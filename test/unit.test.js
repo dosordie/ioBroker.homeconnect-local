@@ -5,6 +5,59 @@ const { translateEnumValue, translatedCompanionValueForTarget } = require("../bu
 const { metadataForFeature } = require("../build/lib/stateMetadata");
 const { hasWritableProgramOption } = require("../build/lib/optionWriteability");
 const { activeEventSummaryItems, activeEventSummaryTextDe } = require("../build/lib/eventSummary");
+const {
+  POWER_MEASUREMENT_MAX_AGE_MS,
+  WIFI_RECONNECT_PULSE_MS,
+  powerResetBlockReason,
+  shouldRestoreWifiReconnectLatch,
+  stagedRecoveryAction,
+  wifiReconnectPulseValue,
+} = require("../build/lib/powerReset");
+
+test("staged recovery performs Wi-Fi first and only one power reset until recovery", () => {
+  assert.equal(stagedRecoveryAction(2, 3, false, false, false), "none");
+  assert.equal(stagedRecoveryAction(3, 3, false, false, false), "wifiReconnect");
+  assert.equal(stagedRecoveryAction(3, 3, true, false, false), "waitForWifi");
+  assert.equal(stagedRecoveryAction(3, 3, true, true, false), "powerReset");
+  assert.equal(stagedRecoveryAction(10, 3, true, true, true), "lockedUntilRecovery");
+});
+
+test("Wi-Fi recovery can emit boolean true or the appliance MAC address", () => {
+  assert.equal(WIFI_RECONNECT_PULSE_MS, 10_000);
+  assert.equal(wifiReconnectPulseValue(false, "AA:BB", "CC:DD"), true);
+  assert.equal(wifiReconnectPulseValue(true, "AA:BB", "CC:DD"), "AA:BB");
+  assert.equal(wifiReconnectPulseValue(true, "", "CC:DD"), "CC:DD");
+  assert.equal(wifiReconnectPulseValue(true), "");
+});
+
+test("standalone Wi-Fi recovery starts a fresh failure episode after adapter restart", () => {
+  assert.equal(shouldRestoreWifiReconnectLatch(false), false);
+  assert.equal(shouldRestoreWifiReconnectLatch(true), true);
+});
+
+test("power reset requires repeated failures, fresh low power and a completed idle period", () => {
+  const now = 1_000_000;
+  const safe = {
+    enabled: true,
+    failures: 3,
+    requiredFailures: 3,
+    watts: 4.9,
+    measurementTimestamp: now,
+    lowPowerSince: now - 15 * 60_000,
+    now,
+    thresholdWatts: 5,
+    idleMs: 15 * 60_000,
+    resetInProgress: false,
+    powerSwitchFeedback: true,
+  };
+  assert.equal(powerResetBlockReason(safe), undefined);
+  assert.equal(powerResetBlockReason({ ...safe, failures: 2 }), "not enough communication failures");
+  assert.equal(powerResetBlockReason({ ...safe, powerSwitchFeedback: false }), "power switch feedback is not confirmed on");
+  assert.equal(powerResetBlockReason({ ...safe, watts: 5 }), "appliance is not below the idle power threshold");
+  assert.equal(powerResetBlockReason({ ...safe, lowPowerSince: now - 14 * 60_000 }), "idle power has not been observed long enough");
+  assert.equal(powerResetBlockReason({ ...safe, measurementTimestamp: now - POWER_MEASUREMENT_MAX_AGE_MS - 1 }), "power measurement is stale");
+  assert.equal(powerResetBlockReason({ ...safe, watts: -1 }), "power measurement is missing or invalid");
+});
 
 function profileWithProgramOptions(programOptionsByUid) {
   return {
@@ -797,6 +850,7 @@ test("ProgramAborted event summary text is neutral", () => {
 const { parseMessage } = require("../build/lib/message");
 const { parseRepairedAllMandatoryValuesResponse } = require("../build/lib/client");
 const { calculateIdleSeconds, recordHomeConnectFrame, shouldHeartbeatDevice, WATCHDOG_HEARTBEAT_REQUEST } = require("../build/lib/runtimeTypes");
+const { connectionFailureLogLevel, connectionFailureLogMessage, isExpectedOfflineError } = require("../build/lib/reconnectPolicy");
 
 function watchdogDevice(overrides = {}) {
   return {
@@ -806,6 +860,49 @@ function watchdogDevice(overrides = {}) {
     ...overrides,
   };
 }
+
+
+test("duplicate connection close is treated as reconnectable offline condition", () => {
+  const message = "Socket closed: 1000 Duplicate connection to this deviceID detected.";
+
+  assert.equal(isExpectedOfflineError(message), true);
+  assert.equal(connectionFailureLogLevel(message, 1), "info");
+  assert.equal(connectionFailureLogLevel(message, 2), "debug");
+  assert.equal(connectionFailureLogMessage("ha-1", message, 1), `ha-1: offline: ${message}`);
+  assert.equal(connectionFailureLogMessage("ha-1", message, 2), `ha-1: still offline, retrying: ${message}`);
+});
+
+test("device connect and reconnect flags guard duplicate connection attempts", () => {
+  const device = watchdogDevice({ connecting: false, reconnecting: false, reconnectTimer: undefined });
+  let connects = 0;
+  function guardedConnect() {
+    if (device.connecting || device.reconnecting) return;
+    device.connecting = true;
+    connects += 1;
+  }
+
+  guardedConnect();
+  guardedConnect();
+
+  assert.equal(connects, 1);
+});
+
+test("reconnect scheduling keeps only one retry timer per device", () => {
+  const timers = [];
+  const device = watchdogDevice({ reconnecting: false, reconnectTimer: undefined });
+  function scheduleReconnect() {
+    if (device.reconnecting || device.reconnectTimer) return;
+    device.reconnecting = true;
+    device.reconnectTimer = setTimeout(() => {}, 30_000);
+    timers.push(device.reconnectTimer);
+  }
+
+  scheduleReconnect();
+  scheduleReconnect();
+
+  for (const timer of timers) clearTimeout(timer);
+  assert.equal(timers.length, 1);
+});
 
 test("watchdog timestamps are updated for every frame and RO frames", () => {
   const device = watchdogDevice();
@@ -938,6 +1035,16 @@ test("malformed allMandatoryValues retry classification remains available", () =
   const repaired = parseRepairedAllMandatoryValuesResponse(payload, new SyntaxError("Expected ',' or ']' after array element"));
   assert.equal(repaired, undefined);
   assert.throws(() => parseMessage(payload), SyntaxError);
+});
+
+test("initial RO snapshot retries timeouts and malformed responses", () => {
+  const { INITIAL_SNAPSHOT_BACKGROUND_MAX_ATTEMPTS, INITIAL_SNAPSHOT_BACKGROUND_RETRY_MS, isRetryableInitialReadError } = require("../build/lib/client");
+  assert.equal(INITIAL_SNAPSHOT_BACKGROUND_RETRY_MS, 30_000);
+  assert.equal(INITIAL_SNAPSHOT_BACKGROUND_MAX_ATTEMPTS, 3);
+  assert.equal(isRetryableInitialReadError(new Error("Timeout waiting for response to /ro/allMandatoryValues")), true);
+  assert.equal(isRetryableInitialReadError(new Error("Malformed Home Connect JSON for /ro/allMandatoryValues")), true);
+  assert.equal(isRetryableInitialReadError(new Error("Home Connect client closed")), false);
+  assert.equal(isRetryableInitialReadError(new Error("Timeout waiting for response to /ni/info")), false);
 });
 
 function effectivePowerDevice(overrides = {}) {

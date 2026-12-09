@@ -4,7 +4,7 @@
   "items": {
     "main": {
       "type": "panel",
-      "label": "Main settings",
+      "label": "General settings",
       "items": {
         "_profileUploadHint": {
           "type": "infoBox",
@@ -96,11 +96,25 @@
           "help": "Creates debug states raw.uid_<uid> with raw Home Connect values.",
           "sm": 12,
           "md": 6
+        }
+      }
+    },
+    "appliances": {
+      "type": "panel",
+      "label": "Appliances",
+      "items": {
+        "_deviceHint": {
+          "type": "infoBox",
+          "title": "Clear per-appliance configuration",
+          "text": "Each row contains only the settings you normally need. For power recovery, link the wattage and real actor status to the corresponding <device>.recovery inputs in Node-RED and observe the boolean power-switch output there. Hover over recovery column headings for detailed explanations.",
+          "boxType": "info",
+          "sm": 12,
+          "md": 12
         },
         "devices": {
           "type": "table",
           "label": "Appliances",
-          "help": "Only Enabled, Name and IP or host should normally be edited. The other columns are filled from the scanned profile ZIP files.",
+          "help": "Configure one appliance per row. Scanned profile metadata is stored automatically. Recovery inputs are created as writable ioBroker objects below each appliance and can be populated from Node-RED.",
           "items": [
             {
               "attr": "enabled",
@@ -128,39 +142,53 @@
               "readOnly": true
             },
             {
-              "attr": "type",
-              "type": "text",
-              "title": "Type",
+              "attr": "enableWifiReconnect",
+              "type": "checkbox",
+              "title": "Enable Wi-Fi recovery",
               "width": "130",
-              "readOnly": true
+              "tooltip": "After the configured number of communication failures, pulse the appliance recovery output for Node-RED."
             },
             {
-              "attr": "brand",
-              "type": "text",
-              "title": "Brand",
+              "attr": "wifiReconnectWaitMinutes",
+              "type": "number",
+              "title": "Recovery wait (minutes)",
+              "width": "140",
+              "tooltip": "Grace period after the Wi-Fi recovery pulse. A power reset is considered only if communication has not recovered when this time expires (minimum 1 minute)."
+            },
+            {
+              "attr": "wifiReconnectUseMac",
+              "type": "checkbox",
+              "title": "Send MAC address",
+              "width": "190",
+              "tooltip": "Send the appliance MAC address instead of true in the Wi-Fi recovery pulse."
+            },
+            {
+              "attr": "enablePowerReset",
+              "type": "checkbox",
+              "title": "Enable power reset",
+              "width": "110",
+              "tooltip": "Enable the second recovery stage. This requires Wi-Fi recovery, power data, and switch feedback; the boolean switch command is exposed as an ioBroker object."
+            },
+            {
+              "attr": "powerResetThresholdWatts",
+              "type": "number",
+              "title": "Idle threshold (W)",
+              "width": "130",
+              "tooltip": "The appliance counts as idle only while measured consumption remains below this value."
+            },
+            {
+              "attr": "powerResetIdleMinutes",
+              "type": "number",
+              "title": "Low-power duration (minutes)",
               "width": "120",
-              "readOnly": true
+              "tooltip": "Consumption must remain continuously below the idle threshold for this entire time before a power reset is allowed (minimum 5 minutes)."
             },
             {
-              "attr": "vib",
-              "type": "text",
-              "title": "VIB",
-              "width": "150",
-              "readOnly": true
-            },
-            {
-              "attr": "connectionType",
-              "type": "text",
-              "title": "Connection",
-              "width": "120",
-              "readOnly": true
-            },
-            {
-              "attr": "profileFile",
-              "type": "text",
-              "title": "Profile file",
-              "width": "520",
-              "readOnly": true
+              "attr": "powerResetFailureCount",
+              "type": "number",
+              "title": "Failures before recovery",
+              "width": "100",
+              "tooltip": "Number of consecutive Home Connect communication failures required before staged recovery starts (minimum 3)."
             }
           ]
         }

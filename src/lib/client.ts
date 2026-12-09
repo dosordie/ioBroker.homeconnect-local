@@ -8,6 +8,8 @@ import { HomeConnectSocketLike } from "./socket";
 import { ConnectionType, HcMessage } from "./types";
 
 const INITIAL_READ_RETRIES = 1;
+export const INITIAL_SNAPSHOT_BACKGROUND_RETRY_MS = 30_000;
+export const INITIAL_SNAPSHOT_BACKGROUND_MAX_ATTEMPTS = 3;
 
 export interface HomeConnectClientOptions {
   host: string;
@@ -17,9 +19,11 @@ export interface HomeConnectClientOptions {
   appName: string;
   appId: string;
   log?: Pick<ioBroker.Logger, "debug" | "info" | "warn" | "error">;
+  deviceLabel?: string;
   messageHandler?: (message: HcMessage) => Promise<void> | void;
   frameHandler?: (message: HcMessage) => void;
   closeHandler?: (error?: Error) => void;
+  communicationFailureHandler?: (error: Error) => void;
 }
 
 interface PartialMessageIdentity {
@@ -32,9 +36,11 @@ export class HomeConnectClient {
   private readonly appName: string;
   private readonly appId: string;
   private readonly log?: HomeConnectClientOptions["log"];
+  private readonly deviceLabel?: string;
   private readonly messageHandler?: HomeConnectClientOptions["messageHandler"];
   private readonly frameHandler?: HomeConnectClientOptions["frameHandler"];
   private readonly closeHandler?: HomeConnectClientOptions["closeHandler"];
+  private readonly communicationFailureHandler?: HomeConnectClientOptions["communicationFailureHandler"];
   private readonly pendingResponses = new PendingResponses();
 
   private serviceVersions: Record<string, number> = {};
@@ -42,15 +48,25 @@ export class HomeConnectClient {
   private lastMsgId?: number;
   private connected = false;
   private closing = false;
+  private socketHandlersAttached = false;
+  private readonly initialSnapshotRetryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly initialSnapshotRetriesInFlight = new Set<string>();
+  private readonly initialSnapshotsReceived = new Set<string>();
+  private readonly initialSnapshotRetryAttempts = new Map<string, number>();
+  private readonly handleSocketMessageBound = (payload: string): void => void this.handleRawMessage(payload);
+  private readonly handleSocketErrorBound = (error: Error): void => this.handleSocketError(error);
+  private readonly handleSocketCloseBound = (code: number, reason: string): void => this.handleSocketClose(code, reason);
 
   public constructor(options: HomeConnectClientOptions) {
     this.socket = createHomeConnectSocket(options);
     this.appName = options.appName;
     this.appId = options.appId;
     this.log = options.log;
+    this.deviceLabel = options.deviceLabel;
     this.messageHandler = options.messageHandler;
     this.frameHandler = options.frameHandler;
     this.closeHandler = options.closeHandler;
+    this.communicationFailureHandler = options.communicationFailureHandler;
   }
 
   public async connect(): Promise<void> {
@@ -66,9 +82,7 @@ export class HomeConnectClient {
     this.sid = initial.sID;
     this.lastMsgId = extractInitialMessageId(initial);
 
-    this.socket.on("message", payload => void this.handleRawMessage(payload));
-    this.socket.on("error", error => this.handleSocketError(error));
-    this.socket.on("close", (code, reason) => this.handleSocketClose(code, reason));
+    this.attachSocketHandlers();
 
     await runHomeConnectHandshake({
       appName: this.appName,
@@ -89,6 +103,8 @@ export class HomeConnectClient {
     if (this.closing) return;
     this.closing = true;
     this.connected = false;
+    this.clearInitialSnapshotRetries();
+    this.detachSocketHandlers();
     this.pendingResponses.rejectAll(new Error("Home Connect client closed"));
     await this.socket.close();
   }
@@ -107,8 +123,8 @@ export class HomeConnectClient {
           break;
         } catch (error) {
           lastError = error;
-          if (attempt < INITIAL_READ_RETRIES && isMalformedJsonError(error)) {
-            this.log?.warn(`GET ${resource} returned malformed JSON, retrying once: ${String(error)}`);
+          if (attempt < INITIAL_READ_RETRIES && isRetryableInitialReadError(error)) {
+            this.log?.warn(`GET ${resource} did not return a usable response, retrying once: ${String(error)}`);
             continue;
           }
           break;
@@ -117,8 +133,61 @@ export class HomeConnectClient {
 
       if (lastError !== undefined) {
         this.log?.warn(`GET ${resource} failed: ${String(lastError)}`);
+        this.communicationFailureHandler?.(lastError instanceof Error ? lastError : new Error(String(lastError)));
+        if (isRetryableInitialReadError(lastError)) this.scheduleInitialSnapshotRetry(resource);
       }
     }
+  }
+
+  private scheduleInitialSnapshotRetry(resource: string): void {
+    if (this.closing || !this.connected || this.initialSnapshotsReceived.has(resource) || this.initialSnapshotRetryTimers.has(resource)) return;
+    if ((this.initialSnapshotRetryAttempts.get(resource) ?? 0) >= INITIAL_SNAPSHOT_BACKGROUND_MAX_ATTEMPTS) {
+      this.log?.warn(`GET ${resource} background retries stopped after ${INITIAL_SNAPSHOT_BACKGROUND_MAX_ATTEMPTS} attempts`);
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.initialSnapshotRetryTimers.delete(resource);
+      void this.retryInitialSnapshot(resource);
+    }, INITIAL_SNAPSHOT_BACKGROUND_RETRY_MS);
+    timer.unref?.();
+    this.initialSnapshotRetryTimers.set(resource, timer);
+    this.log?.warn(`GET ${resource} will be retried in ${INITIAL_SNAPSHOT_BACKGROUND_RETRY_MS / 1000}s while the device remains connected`);
+  }
+
+  private async retryInitialSnapshot(resource: string): Promise<void> {
+    if (this.closing || !this.connected || this.initialSnapshotRetriesInFlight.has(resource)) return;
+    this.initialSnapshotRetriesInFlight.add(resource);
+    this.initialSnapshotRetryAttempts.set(resource, (this.initialSnapshotRetryAttempts.get(resource) ?? 0) + 1);
+    try {
+      const response = await this.sendSync({ resource, action: "GET" }, 20_000);
+      await this.forwardMessage(response);
+      this.markInitialSnapshotReceived(resource);
+      this.log?.info(`GET ${resource} background retry succeeded`);
+    } catch (error) {
+      if (this.closing || !this.connected || this.initialSnapshotsReceived.has(resource)) return;
+      this.log?.warn(`GET ${resource} background retry failed: ${String(error)}`);
+      this.communicationFailureHandler?.(error instanceof Error ? error : new Error(String(error)));
+      if (isRetryableInitialReadError(error)) this.scheduleInitialSnapshotRetry(resource);
+    } finally {
+      this.initialSnapshotRetriesInFlight.delete(resource);
+    }
+  }
+
+  private markInitialSnapshotReceived(resource: string | undefined): void {
+    if (!resource) return;
+    this.initialSnapshotsReceived.add(resource);
+    this.initialSnapshotRetryAttempts.delete(resource);
+    const timer = this.initialSnapshotRetryTimers.get(resource);
+    if (timer) clearTimeout(timer);
+    this.initialSnapshotRetryTimers.delete(resource);
+  }
+
+  private clearInitialSnapshotRetries(): void {
+    for (const timer of this.initialSnapshotRetryTimers.values()) clearTimeout(timer);
+    this.initialSnapshotRetryTimers.clear();
+    this.initialSnapshotRetriesInFlight.clear();
+    this.initialSnapshotsReceived.clear();
+    this.initialSnapshotRetryAttempts.clear();
   }
 
   public async writeValue(uid: number, value: unknown): Promise<HcMessage> {
@@ -179,6 +248,26 @@ export class HomeConnectClient {
     return response;
   }
 
+  private attachSocketHandlers(): void {
+    if (this.socketHandlersAttached) return;
+    this.socket.on("message", this.handleSocketMessageBound);
+    this.socket.on("error", this.handleSocketErrorBound);
+    this.socket.on("close", this.handleSocketCloseBound);
+    this.socketHandlersAttached = true;
+  }
+
+  private detachSocketHandlers(): void {
+    if (!this.socketHandlersAttached) return;
+    this.socket.off("message", this.handleSocketMessageBound);
+    this.socket.off("error", this.handleSocketErrorBound);
+    this.socket.off("close", this.handleSocketCloseBound);
+    this.socketHandlersAttached = false;
+  }
+
+  private logPrefix(): string {
+    return this.deviceLabel ? `${this.deviceLabel}: ` : "";
+  }
+
   private prepareMessage(message: HcMessage): HcMessage {
     return {
       ...message,
@@ -229,6 +318,8 @@ export class HomeConnectClient {
 
     this.frameHandler?.(message);
 
+    if (message.action === "RESPONSE") this.markInitialSnapshotReceived(message.resource);
+
     if (message.action === "RESPONSE" && this.pendingResponses.resolve(message)) {
       return;
     }
@@ -249,18 +340,25 @@ export class HomeConnectClient {
   }
 
   private handleSocketError(error: Error): void {
-    this.log?.warn(`Home Connect socket error: ${error.message}`);
+    this.log?.warn(`${this.logPrefix()}Home Connect socket error: ${error.message}`);
     if (this.connected) {
       this.closeHandler?.(error);
     }
   }
 
   private handleSocketClose(code: number, reason: string): void {
-    this.log?.warn(`Home Connect socket closed: ${code} ${reason}`);
+    const message = `Socket closed: ${code} ${reason}`;
+    if (reason.includes("Duplicate connection to this deviceID detected")) {
+      this.log?.debug(`${this.logPrefix()}Home Connect socket closed: ${code} ${reason}`);
+    } else {
+      this.log?.warn(`${this.logPrefix()}Home Connect socket closed: ${code} ${reason}`);
+    }
     this.connected = false;
-    this.pendingResponses.rejectAll(new Error(`Socket closed: ${code} ${reason}`));
+    this.detachSocketHandlers();
+    const error = new Error(message);
+    this.pendingResponses.rejectAll(error);
     if (!this.closing) {
-      this.closeHandler?.();
+      this.closeHandler?.(error);
     }
   }
 }
@@ -278,6 +376,17 @@ function extractPartialMessageIdentity(payload: string): PartialMessageIdentity 
 
 function isMalformedJsonError(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith("Malformed Home Connect JSON");
+}
+
+/**
+ * Some appliances sporadically ignore the first RO snapshot request while they
+ * are still completing their device-ready initialization. A late response is
+ * still forwarded by handleRawMessage, but retrying also gives appliances that
+ * dropped the request a chance to provide their complete initial state.
+ */
+export function isRetryableInitialReadError(error: unknown): boolean {
+  return isMalformedJsonError(error)
+    || (error instanceof Error && error.message.startsWith("Timeout waiting for response to /ro/"));
 }
 
 export function parseRepairedAllMandatoryValuesResponse(payload: string, error: unknown): HcMessage | undefined {

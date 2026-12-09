@@ -1299,3 +1299,59 @@ test("effective power state uses raw telemetry rather than a lossy boolean", () 
   });
   assert.equal(evaluateEffectivePowerState(device).effectivePowerState, "Standby");
 });
+
+test("consumption and load metadata use native device units, not guessed kWh", () => {
+  const profile = profileWithProgramOptions({});
+  const unit = feature => metadataForFeature(feature, "0300", profile).unit;
+  assert.equal(unit("BSH.Common.Status.Program.All.Energy.Consumed"), "Wh");
+  assert.equal(unit("BSH.Common.Status.Program.All.Water.Consumed"), "ml");
+  assert.equal(unit("LaundryCare.Washer.Status.Detergent.All.Consumed"), "ml");
+  assert.equal(unit("LaundryCare.Washer.Status.Softener.All.Consumed"), "ml");
+  assert.equal(unit("LaundryCare.Common.Option.LoadRecommendation"), "g");
+  assert.equal(unit("LaundryCare.Washer.Status.ProcessingData.LaundryLoad"), "g");
+  assert.equal(unit("LaundryCare.Washer.Status.ProcessingData.PeakFinalSpinSpeed"), "rpm");
+  assert.equal(unit("Cooking.Hob.Setting.EnergyConsumptionIndication"), "");
+  assert.equal(unit("BSH.Common.Option.EnergyForecast"), "%");
+});
+
+test("profile downloader v2-style AES and TLS ZIPs import directly, including nested XML", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const AdmZip = require("adm-zip");
+  const { loadProfiles } = require("../build/lib/profile");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hc-profile-test-"));
+  try {
+    for (const connectionType of ["AES", "TLS"]) {
+      const haId = "TEST-" + connectionType;
+      const featureMappingFileName = haId + "_FeatureMapping.xml";
+      const deviceDescriptionFileName = haId + "_DeviceDescription.xml";
+      const json = { haId, type: "Washer", serialNumber: "test", brand: "SIEMENS", vib: "TEST", mac: "000000000000", featureMappingFileName, deviceDescriptionFileName, created: "2026-11-28_12-00-00", connectionType, key: "synthetic-test-key" };
+      if (connectionType === "AES") json.iv = "synthetic-test-iv";
+      const zip = new AdmZip();
+      zip.addFile(haId + ".json", Buffer.from(JSON.stringify(json)));
+      zip.addFile("vendor/" + featureMappingFileName, Buffer.from('<featureMapping><feature refUID="021B">BSH.Common.Setting.PowerState</feature></featureMapping>'));
+      zip.addFile("vendor/" + deviceDescriptionFileName, Buffer.from('<device><setting uid="021B" access="readWrite" available="true" enumerationType="0204"/><enumerationType enid="0204"><!--Off--><enumeration value="1"/><!--On--><enumeration value="2"/></enumerationType></device>'));
+      zip.addFile("ignored.txt", Buffer.from("extra entry"));
+      const target = path.join(dir, haId + ".zip");
+      zip.writeZip(target);
+      const [profile] = loadProfiles(target);
+      assert.equal(profile.haId, haId);
+      assert.equal(profile.connectionType, connectionType);
+      assert.equal(profile.iv, json.iv);
+      assert.equal(profile.featureMapping.featuresByUid["021B"], "BSH.Common.Setting.PowerState");
+      assert.equal(profile.featureMapping.featureDescriptionsByUid["021B"].access, "readWrite");
+      assert.equal(profile.profileFile, target);
+    }
+    assert.equal(loadProfiles(dir).length, 2);
+    // ZIP import must not extract credentials into the configured profile directory.
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["TEST-AES.zip", "TEST-TLS.zip"]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("identity response preserves appliance-sensitive deviceType/deviceName/deviceID order", () => {
+  const { appIdentityResponse } = require("../build/lib/clientProtocol");
+  const { dumpMessage } = require("../build/lib/message");
+  const wire = JSON.parse(dumpMessage(appIdentityResponse({ action: "NOTIFY", resource: "/ei/initialValues", version: 2, sID: 1, msgID: 2 }, "Test", "id")));
+  assert.deepEqual(Object.keys(wire.data[0]), ["deviceType", "deviceName", "deviceID"]);
+});

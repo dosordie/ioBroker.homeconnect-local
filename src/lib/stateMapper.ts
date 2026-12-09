@@ -1,5 +1,6 @@
 import { lastMeaningfulNamePart, normalizeUid, sanitizeObjectId } from "./ids";
 import { ApplianceProfile, RoValue, StateTarget } from "./types";
+import { LATEST_PROGRAM_SESSION, serializeProgramSession } from "./programSession";
 
 const PHASE_NAMES = new Set(["ProgramPhase", "ProcessPhase"]);
 const IDLE_LAUNDRY_PROCESS_PHASE_FEATURES = new Set([
@@ -50,7 +51,7 @@ export class StateMapper {
     const rawStateName = lastMeaningfulNamePart(featureName);
     const stateName = sanitizeObjectId(this.stateNameFor(featureName, rawStateName));
     const category = this.categoryFor(featureName, stateName);
-    const translatedValue = this.translateValue(uid, value.value);
+    const translatedValue = featureName === LATEST_PROGRAM_SESSION ? serializeProgramSession(value.value) ?? "" : this.translateValue(uid, value.value);
     if (
       IDLE_LAUNDRY_PROCESS_PHASE_FEATURES.has(featureName) &&
       (isIdleLaundryProcessPhaseValue(value.value) || isIdleLaundryProcessPhaseValue(translatedValue))

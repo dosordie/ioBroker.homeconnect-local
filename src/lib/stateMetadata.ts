@@ -13,7 +13,12 @@ const KNOWN_FEATURE_METADATA: Array<{ pattern: RegExp; metadata: StateCommonMeta
   { pattern: /ProgramProgress$/i, metadata: { unit: "%", min: 0, max: 100 } },
   { pattern: /Temperature/i, metadata: { unit: "°C" } },
   { pattern: /(?:^|\.)Power(?:\.|$)/i, metadata: { unit: "W" } },
-  { pattern: /Energy/i, metadata: { unit: "kWh" } },
+  { pattern: /^BSH\.Common\.Status\.Program\.All\.Energy\.Consumed$/, metadata: { unit: "Wh" } },
+  { pattern: /^BSH\.Common\.Status\.Program\.All\.Water\.Consumed$/, metadata: { unit: "ml" } },
+  { pattern: /^LaundryCare\.Washer\.Status\.(?:Detergent|Softener)\.All\.Consumed$/, metadata: { unit: "ml" } },
+  { pattern: /^LaundryCare\.(?:Common\.Option\.LoadRecommendation|Washer\.Status\.ProcessingData\.LaundryLoad)$/, metadata: { unit: "g" } },
+  { pattern: /^LaundryCare\.Washer\.Status\.ProcessingData\.PeakFinalSpinSpeed$/, metadata: { unit: "rpm" } },
+  { pattern: /(?:EnergyConsumptionIndication|AllowEnergyManagement|CustomerEnergyManagerPaired)$/, metadata: { unit: "" } },
   { pattern: /(?:WaterForecast|EnergyForecast)$/i, metadata: { unit: "%" } },
 ];
 
@@ -41,6 +46,7 @@ export function metadataFromDescriptionChange(change: Record<string, unknown>): 
 
 function copyNumber(source: Record<string, unknown>, target: StateCommonMetadata, key: "min" | "max" | "step", names: string[]): void {
   for (const name of names) {
+    if (source[name] === undefined || source[name] === null || source[name] === "") continue;
     const value = Number(source[name]);
     if (Number.isFinite(value)) {
       target[key] = value;

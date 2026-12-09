@@ -34,6 +34,17 @@ export interface FeatureMapping {
   enumTypeByUid: Record<string, string>;
   enumValuesByType: Record<string, Record<string, string>>;
   programOptionsByUid: Record<string, ProgramOptionDescription[]>;
+  featureDescriptionsByUid?: Record<string, FeatureDescription>;
+}
+
+export interface FeatureDescription {
+  access?: string;
+  available?: boolean;
+  min?: number;
+  max?: number;
+  fullOptionSet?: boolean;
+  handling?: string;
+  level?: string;
 }
 
 export interface ProgramOptionDescription {

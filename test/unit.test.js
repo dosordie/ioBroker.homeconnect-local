@@ -1238,3 +1238,225 @@ test("hob zone feature detection is generic and not UID based", () => {
   assert.equal(isHobZoneFeature(hobFeature("120", "PowerLevel")), true);
   assert.equal(isHobZoneFeature("Cooking.Hob.Status.Zone.120.Temperature"), false);
 });
+
+test("power control respects appliance enums, access, availability and range", () => {
+  const { resolvePowerAction, mergeFeatureDescription, powerRequest, powerLabel, fullOptionSetRequired } = require("../build/lib/powerControl");
+  const profile = { featureMapping: {
+    featuresByUid: { "021B": "BSH.Common.Setting.PowerState", "0218": "BSH.Common.Command.MainsPowerOff", "0101": "BSH.Common.Root.SelectedProgram" },
+    enumTypeByUid: { "021B": "0204" },
+    enumValuesByType: { "0204": { 0: "MainsOff", 2: "On", 3: "Standby" } },
+    featureDescriptionsByUid: { "021B": { access: "read", available: true, min: 0, max: 3 }, "0218": { access: "writeOnly", available: false }, "0101": { fullOptionSet: true } }
+  }};
+  const ctx = { profile, liveFeatureDescriptions: new Map() };
+  assert.equal(resolvePowerAction(ctx, false), undefined);
+  assert.equal(resolvePowerAction(ctx, true), undefined);
+  ctx.liveFeatureDescriptions.set("0218", mergeFeatureDescription(undefined, { available: true }));
+  assert.deepEqual(resolvePowerAction(ctx, false), { uid: 536, value: true, feature: "BSH.Common.Command.MainsPowerOff" });
+  ctx.liveFeatureDescriptions.set("0218", mergeFeatureDescription(ctx.liveFeatureDescriptions.get("0218"), { available: false }));
+  ctx.liveFeatureDescriptions.set("021B", mergeFeatureDescription(undefined, { access: "READWRITE" }));
+  assert.equal(resolvePowerAction(ctx, false).value, 3);
+  assert.equal(resolvePowerAction(ctx, true).value, 2);
+  ctx.liveFeatureDescriptions.set("021B", mergeFeatureDescription(ctx.liveFeatureDescriptions.get("021B"), { max: 2 }));
+  assert.equal(resolvePowerAction(ctx, false), undefined);
+  assert.equal(powerRequest("bogus"), undefined);
+  assert.equal(powerRequest(false), false);
+  assert.equal(powerLabel(ctx, 3), "Standby");
+  assert.equal(fullOptionSetRequired(ctx), true);
+  ctx.liveFeatureDescriptions.set("0101", { fullOptionSet: false });
+  assert.equal(fullOptionSetRequired(ctx), false);
+  profile.featureMapping.enumValuesByType["0204"] = { 1: "Off", 2: "On" };
+  assert.equal(resolvePowerAction(ctx, false).value, 1);
+});
+
+test("full option set includes known defaults and false values but never missing values", () => {
+  assert.equal(shouldSendAutomaticStartOption("Dishcare.Dishwasher.Option.HygienePlus", false, false, true), true);
+  assert.equal(shouldSendAutomaticStartOption("Option.Example", 0, 0, true), true);
+  assert.equal(shouldSendAutomaticStartOption("Option.Example", undefined, 0, true), false);
+});
+
+test("reconnect backoff preserves normal offline interval and caps unexpected failures", () => {
+  const { reconnectDelaySeconds } = require("../build/lib/reconnectPolicy");
+  assert.equal(reconnectDelaySeconds(30, 20, "ECONNREFUSED"), 30);
+  assert.equal(reconnectDelaySeconds(30, 2, "Handshake failed"), 60);
+  assert.equal(reconnectDelaySeconds(30, 20, "Handshake failed"), 300);
+  assert.equal(reconnectDelaySeconds("invalid", 1, "Handshake failed"), 30);
+});
+
+test("power description parsing keeps access, zero min and fullOptionSet", () => {
+  const { parseFeatureMapping } = require("../build/lib/profileXml");
+  const result = parseFeatureMapping('<featureMapping/>', '<device><setting uid="021B" access="read" available="true" min="0" max="3"/><command uid="0218" access="writeOnly" available="false"/><selectedProgram uid="0101" fullOptionSet="true"/></device>');
+  assert.equal(result.featureDescriptionsByUid["021B"].min, 0);
+  assert.equal(result.featureDescriptionsByUid["021B"].access, "read");
+  assert.equal(result.featureDescriptionsByUid["0218"].available, false);
+  assert.equal(result.featureDescriptionsByUid["0101"].fullOptionSet, true);
+});
+
+test("effective power state uses raw telemetry rather than a lossy boolean", () => {
+  const { evaluateEffectivePowerState } = require("../build/lib/effectivePowerState");
+  const device = effectivePowerDevice({
+    stateValuesByFeature: new Map([["BSH.Common.Setting.PowerState", false]]),
+    rawValuesByFeature: new Map([["BSH.Common.Setting.PowerState", 4]])
+  });
+  assert.equal(evaluateEffectivePowerState(device).effectivePowerState, "Standby");
+});
+
+test("consumption and load metadata use native device units, not guessed kWh", () => {
+  const profile = profileWithProgramOptions({});
+  const unit = feature => metadataForFeature(feature, "0300", profile).unit;
+  assert.equal(unit("BSH.Common.Status.Program.All.Energy.Consumed"), "Wh");
+  assert.equal(unit("BSH.Common.Status.Program.All.Water.Consumed"), "ml");
+  assert.equal(unit("LaundryCare.Washer.Status.Detergent.All.Consumed"), "ml");
+  assert.equal(unit("LaundryCare.Washer.Status.Softener.All.Consumed"), "ml");
+  assert.equal(unit("LaundryCare.Common.Option.LoadRecommendation"), "g");
+  assert.equal(unit("LaundryCare.Washer.Status.ProcessingData.LaundryLoad"), "g");
+  assert.equal(unit("LaundryCare.Washer.Status.ProcessingData.PeakFinalSpinSpeed"), "rpm");
+  assert.equal(unit("Cooking.Hob.Setting.EnergyConsumptionIndication"), "");
+  assert.equal(unit("BSH.Common.Option.EnergyForecast"), "%");
+});
+
+test("profile downloader v2-style AES and TLS ZIPs import directly, including nested XML", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const AdmZip = require("adm-zip");
+  const { loadProfiles } = require("../build/lib/profile");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hc-profile-test-"));
+  try {
+    for (const connectionType of ["AES", "TLS"]) {
+      const haId = "TEST-" + connectionType;
+      const featureMappingFileName = haId + "_FeatureMapping.xml";
+      const deviceDescriptionFileName = haId + "_DeviceDescription.xml";
+      const json = { haId, type: "Washer", serialNumber: "test", brand: "SIEMENS", vib: "TEST", mac: "000000000000", featureMappingFileName, deviceDescriptionFileName, created: "2026-11-28_12-00-00", connectionType, key: "synthetic-test-key" };
+      if (connectionType === "AES") json.iv = "synthetic-test-iv";
+      const zip = new AdmZip();
+      zip.addFile(haId + ".json", Buffer.from(JSON.stringify(json)));
+      zip.addFile("vendor/" + featureMappingFileName, Buffer.from('<featureMapping><feature refUID="021B">BSH.Common.Setting.PowerState</feature></featureMapping>'));
+      zip.addFile("vendor/" + deviceDescriptionFileName, Buffer.from('<device><setting uid="021B" access="readWrite" available="true" enumerationType="0204"/><enumerationType enid="0204"><!--Off--><enumeration value="1"/><!--On--><enumeration value="2"/></enumerationType></device>'));
+      zip.addFile("ignored.txt", Buffer.from("extra entry"));
+      const target = path.join(dir, haId + ".zip");
+      zip.writeZip(target);
+      const [profile] = loadProfiles(target);
+      assert.equal(profile.haId, haId);
+      assert.equal(profile.connectionType, connectionType);
+      assert.equal(profile.iv, json.iv);
+      assert.equal(profile.featureMapping.featuresByUid["021B"], "BSH.Common.Setting.PowerState");
+      assert.equal(profile.featureMapping.featureDescriptionsByUid["021B"].access, "readWrite");
+      assert.equal(profile.profileFile, target);
+    }
+    assert.equal(loadProfiles(dir).length, 2);
+    // ZIP import must not extract credentials into the configured profile directory.
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["TEST-AES.zip", "TEST-TLS.zip"]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("identity response preserves appliance-sensitive deviceType/deviceName/deviceID order", () => {
+  const { appIdentityResponse } = require("../build/lib/clientProtocol");
+  const { dumpMessage } = require("../build/lib/message");
+  const wire = JSON.parse(dumpMessage(appIdentityResponse({ action: "NOTIFY", resource: "/ei/initialValues", version: 2, sID: 1, msgID: 2 }, "Test", "id")));
+  assert.deepEqual(Object.keys(wire.data[0]), ["deviceType", "deviceName", "deviceID"]);
+});
+
+test("event acknowledgement uses the event UID and respects profile handling, access and live state", () => {
+  const { resolveEventAction, eventActionItems } = require("../build/lib/eventActions");
+  const { parseFeatureMapping } = require("../build/lib/profileXml");
+  const fm = '<featureMapping><feature refUID="0006">BSH.Common.Command.AcknowledgeEvent</feature><feature refUID="0010">BSH.Common.Command.RejectEvent</feature><feature refUID="021C">BSH.Common.Event.ProgramFinished</feature><feature refUID="4003">LaundryCare.Washer.Event.ReleaseRinseHoldPending</feature><feature refUID="0015">BSH.Common.Event.SoftwareUpdateAvailable</feature><feature refUID="020D">BSH.Common.Event.CriticalFault</feature></featureMapping>';
+  const dd = '<device><command uid="0006" access="writeOnly" available="true"/><command uid="0010" access="writeOnly" available="true"/><event uid="021C" handling="acknowledge" level="hint"/><event uid="4003" handling="decision" level="hint"/><event uid="0015" handling="acknowledge" level="hint"/><event uid="020D" handling="acknowledge" level="critical"/></device>';
+  const profile = { featureMapping: parseFeatureMapping(fm, dd) };
+  const ctx = { profile, liveFeatureDescriptions: new Map(), eventValuesByFeature: new Map(Object.values(profile.featureMapping.featuresByUid).filter(x=>x.includes(".Event.")).map(x=>[x,"Present"])) };
+  const finished = "BSH.Common.Event.ProgramFinished";
+  const decision = "LaundryCare.Washer.Event.ReleaseRinseHoldPending";
+  assert.deepEqual(resolveEventAction(ctx,"acknowledge",finished), { uid: 6, value: 0x021C, feature: finished });
+  assert.equal(resolveEventAction(ctx,"reject",finished), undefined);
+  assert.deepEqual(resolveEventAction(ctx,"reject",decision), { uid: 16, value: 0x4003, feature: decision });
+  assert.equal(resolveEventAction(ctx,"acknowledge",true), undefined);
+  assert.equal(resolveEventAction(ctx,"acknowledge","BSH.Common.Event.SoftwareUpdateAvailable"), undefined);
+  assert.equal(resolveEventAction(ctx,"acknowledge","BSH.Common.Event.CriticalFault"), undefined);
+  assert.equal(eventActionItems(ctx).find(x=>x.feature===finished).canAcknowledge,true);
+  ctx.eventValuesByFeature.set(finished,"Confirmed");
+  assert.equal(resolveEventAction(ctx,"acknowledge",finished), undefined);
+  ctx.liveFeatureDescriptions.set("0010",{available:false});
+  assert.equal(resolveEventAction(ctx,"reject",decision), undefined);
+});
+
+test("profile diagnostic report does not serialize credentials, network identifiers or arbitrary raw text", () => {
+  const { profileDiagnosticReport } = require("../build/lib/profileDiagnostics");
+  const profile = { haId:"SECRET-HaId",key:"SECRET-KEY",iv:"SECRET-IV",mac:"SECRET-MAC",serialNumber:"SECRET-SERIAL",profileFile:"SECRET-PATH",vib:"TEST",brand:"SIEMENS",type:"Washer",connectionType:"AES",featureMapping:{ featuresByUid:{"021B":"BSH.Common.Setting.PowerState","9999":"BSH.Common.Status.Example"}, enumTypeByUid:{"021B":"0204"},enumValuesByType:{"0204":{"2":"On"}},featureDescriptionsByUid:{"021B":{access:"read"}},programOptionsByUid:{} } };
+  const ctx = { profile,connected:true,liveFeatureDescriptions:new Map([["021B",{access:"readWrite"}]]),rawValuesByFeature:new Map([["BSH.Common.Setting.PowerState",2],["BSH.Common.Status.Example","SECRET-TEXT"]]) };
+  const report = profileDiagnosticReport(ctx);
+  assert.equal(report.features[0].access,"readWrite");
+  assert.equal(report.features[0].currentEnum,"On");
+  assert.equal(JSON.stringify(report).includes("SECRET"),false);
+  assert.equal(profileDiagnosticReport({...ctx,connected:false}).features[0].currentEnum,undefined);
+});
+
+test("AES payload limit rejects oversized messages before crypto state is changed", () => {
+  const { assertAesMessageSize, MAX_AES_MESSAGE_BYTES } = require("../build/lib/aesSocket");
+  assert.doesNotThrow(()=>assertAesMessageSize(MAX_AES_MESSAGE_BYTES));
+  assert.throws(()=>assertAesMessageSize(MAX_AES_MESSAGE_BYTES+1), /exceeds/);
+});
+
+test("adapter subscribes to the diagnostic export trigger during startup", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = fs.readFileSync(path.join(__dirname, "../build/main.js"), "utf8");
+  assert.match(source, /subscribeStatesAsync\("\*\.diagnostics\.ExportProfile"\)/);
+});
+
+test("latest program session payload is preserved without guessing the device's schema", () => {
+  const { LATEST_PROGRAM_SESSION, serializeProgramSession } = require("../build/lib/programSession");
+  const { StateMapper } = require("../build/lib/stateMapper");
+  const profile = { featureMapping: { featuresByUid: { "0271": LATEST_PROGRAM_SESSION, "0001": "BSH.Common.Command.DeactivateWiFi" }, enumTypeByUid: {}, enumValuesByType: {}, programOptionsByUid: {} } };
+  const mapper = new StateMapper(profile);
+  const raw = { detail: [{uid: 1, value: 0}], unknown: "a" };
+  assert.deepEqual(JSON.parse(serializeProgramSession(raw)), raw);
+  assert.equal(serializeProgramSession("opaque"), '"opaque"');
+  assert.equal(serializeProgramSession(0), "0");
+  assert.equal(serializeProgramSession(null), undefined);
+  const target = mapper.toStateTarget({uid: 0x0271, value: raw});
+  assert.equal(target.id, "status.ProgramSessionSummary.Latest");
+  assert.deepEqual(JSON.parse(target.value), raw);
+  assert.equal(mapper.toStateTarget({uid: 0x0271, value: 1}).value, "1");
+});
+
+test("simple acknowledgement summary excludes decisions and unavailable events", () => {
+  const { eventAcknowledgementSummary } = require("../build/lib/eventActions");
+  const items = [
+    {handling:"acknowledge",canAcknowledge:true,text_de:"Maschinenpflege empfohlen"},
+    {handling:"decision",canAcknowledge:true,text_de:"Entscheidung erforderlich"},
+    {handling:"acknowledge",canAcknowledge:false,text_de:"Bereits bestätigt"},
+    {handling:"ACKNOWLEDGE",canAcknowledge:true,text_de:"Filterreinigung empfohlen"}
+  ];
+  assert.deepEqual(eventAcknowledgementSummary(items), {count:2,text_de:"Maschinenpflege empfohlen, Filterreinigung empfohlen"});
+  assert.deepEqual(eventAcknowledgementSummary([]), {count:0,text_de:""});
+});
+
+test("decode observed dishwasher session structure and preserve unknown or false values", () => {
+  const { decodeProgramSession } = require("../build/lib/programSession");
+  const mapping = { featuresByUid: {
+    "2004":"Dishcare.Dishwasher.Program.Eco50",
+    "1403":"Dishcare.Dishwasher.Option.HygienePlus",
+    "0272":"BSH.Common.Status.ProgramRunDetail.EndTrigger",
+    "1104":"Dishcare.Dishwasher.Setting.ExtraDry",
+    "1105":"Dishcare.Dishwasher.Setting.HotWater",
+    "1102":"Dishcare.Dishwasher.Setting.RinseAid"
+  }, enumTypeByUid: {"0272":"0001","1105":"0002","1102":"0003"},
+    enumValuesByType: {"0001":{"0":"ProgramFinished"},"0002":{"1":"HotWater"},"0003":{"3":"R03"}},programOptionsByUid:{} };
+  const raw = {start:"2026-01-01T12:15:27+00:00",end:"2026-01-01T16:15:33+00:00",counter:364,sequence:[{configuration:{program:8196,options:[{uid:5123,value:false},{uid:65534,value:0}]},details:[{uid:626,value:0},{uid:4356,value:true},{uid:4357,value:1},{uid:4354,value:3}]}]};
+  const result = decodeProgramSession(raw,mapping);
+  assert.equal(result.durationSeconds,14406);
+  assert.equal(result.counter,364);
+  assert.equal(result.program,"Dishcare.Dishwasher.Program.Eco50");
+  assert.equal(result.program_de,"Eco 50°");
+  assert.equal(result.endTrigger,"ProgramFinished");
+  assert.equal(result.endTrigger_de,"Programm normal beendet");
+  assert.equal(result.sequence[0].options[0].value,false);
+  assert.equal(result.sequence[0].options[1].value,0);
+  assert.equal(result.sequence[0].options[1].feature,undefined);
+  assert.equal(result.sequence[0].details[1].value,true);
+  assert.equal(result.sequence[0].details[2].value,"HotWater");
+  assert.equal(result.sequence[0].details[3].value,"R03");
+  assert.deepEqual(decodeProgramSession(JSON.stringify(raw),mapping),result);
+  assert.equal(decodeProgramSession({...raw,end:"invalid"},mapping).durationSeconds,undefined);
+  assert.equal(decodeProgramSession("unknown",mapping),undefined);
+  assert.equal(decodeProgramSession({...raw,sequence:[]},mapping).program,undefined);
+});

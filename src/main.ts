@@ -10,10 +10,6 @@ import {
   ACTIVE_PROGRAM_FEATURE,
   DANGEROUS_COMMAND_MARKERS,
   FINISH_IN_FEATURE,
-  POWER_STATE_OFF,
-  POWER_STATE_ON,
-  POWER_STATE_UID,
-  POWER_STATE_UID_NUMBER,
   SELECTED_PROGRAM_FEATURE,
   START_IN_FEATURE,
 } from "./lib/constants";
@@ -21,15 +17,19 @@ import { normalizeUid, sanitizeObjectId } from "./lib/ids";
 import { loadProfiles } from "./lib/profile";
 import { DiscoveredHomeConnectDevice, DiscoveryProfileMatch, matchDiscoveredDeviceToProfile, startHomeConnectDiscovery, stopHomeConnectDiscovery } from "./lib/mdnsDiscovery";
 import { DiscoveryDeviceAdded, DiscoveryDeviceEnabled, DiscoveryHostUpdate, addOrEnableConfiguredDevicesFromDiscovery, updateConfiguredDeviceHostsFromDiscovery } from "./lib/discoveryConfigUpdate";
-import { connectionFailureLogLevel, connectionFailureLogMessage } from "./lib/reconnectPolicy";
+import { connectionFailureLogLevel, connectionFailureLogMessage, reconnectDelaySeconds } from "./lib/reconnectPolicy";
 import { calculateIdleSeconds, DEFAULT_WATCHDOG_HEARTBEAT_IDLE_MS, recordHomeConnectFrame, RunningDevice, shouldHeartbeatDevice, WATCHDOG_HEARTBEAT_REQUEST, WritableState } from "./lib/runtimeTypes";
 import { StateMapper } from "./lib/stateMapper";
 import { activeEventSummaryItems, activeEventSummaryTextDe } from "./lib/eventSummary";
+import { ACKNOWLEDGE_EVENT, REJECT_EVENT, eventActionItems, eventAcknowledgementSummary, isEventActionCommand, resolveEventAction } from "./lib/eventActions";
+import { profileDiagnosticReport } from "./lib/profileDiagnostics";
+import { LATEST_PROGRAM_SESSION, serializeProgramSession, decodeProgramSession } from "./lib/programSession";
 import { clearProgramPhaseDisplayTargets, coerceStateValueForObjectType, finalProgramEndCompanionTargets, finalProgramEndDisplayTargets, isActiveProgramFinishedEventValue, isFinishedOperationState, isIdleOperationState, isNoActiveProgramValue, isOffEffectivePowerState, nonEmptyClearProgramPhaseDisplayTargets, OPERATION_STATE_FEATURE, PROGRAM_FINISHED_EVENT_FEATURE } from "./lib/programTelemetryFinalizer";
-import { durationToSeconds, isTruthyWrite, parseJsonObject, stateValueToPowerBoolean, stateValueToRaw, toStateValue } from "./lib/valueConverter";
+import { durationToSeconds, isTruthyWrite, parseJsonObject, stateValueToRaw, toStateValue } from "./lib/valueConverter";
 import { mergeStartOptionValues, shouldSendAutomaticStartOption } from "./lib/startOptions";
 import { evaluateStartAvailability, StartAvailability } from "./lib/startAvailability";
 import { evaluateEffectivePowerState, POWER_STATE_FEATURE } from "./lib/effectivePowerState";
+import { featureUid, fullOptionSetRequired, isFeatureWritable, MAINS_POWER_OFF, mergeFeatureDescription, powerLabel, powerRequest, resolvePowerAction } from "./lib/powerControl";
 import { evaluateHobZoneSummary, isHobZoneFeature } from "./lib/hobActiveZones";
 import { hasWritableProgramOption, isProgramOptionDescriptionWritable, isReadOnlyProgramOption, isWritableAccess, normalizedAccess } from "./lib/optionWriteability";
 import { AdapterNativeConfig, ApplianceProfile, ConfiguredDevice, HcMessage, RoValue, StateTarget } from "./lib/types";
@@ -82,6 +82,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     await this.subscribeStatesAsync("*.options.*");
     await this.subscribeStatesAsync("*.commands.*");
     await this.subscribeStatesAsync("*.program.*");
+    await this.subscribeStatesAsync("*.diagnostics.ExportProfile");
     await this.subscribeStatesAsync("discovery.scanNow");
 
     const profilePath = this.currentConfig.profilePath?.trim();
@@ -514,11 +515,13 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     await this.ensureHobActiveZoneObjects(device);
     await this.ensureStartAvailabilityStates(device);
     await this.ensureProgramStates(device);
+    await this.ensureProgramSessionStates(device);
     await this.ensureEventSummaryStates(device);
+    await this.prepareEventActions(device);
+    await this.prepareProfileDiagnostics(device);
     await this.prepareRootProgramAliasObjects(device);
 
-    await this.ensureStateObject(`${baseId}.settings.PowerState`, "BSH.Common.Setting.PowerState", false, "switch", true);
-    this.registerWritableState(device, `${baseId}.settings.PowerState`, POWER_STATE_UID_NUMBER, "BSH.Common.Setting.PowerState", "value");
+    await this.refreshPowerControl(device);
 
     await this.prepareCommandObjects(device);
     if (this.unloaded) return;
@@ -886,6 +889,40 @@ class HomeconnectLocalAdapter extends utils.Adapter {
   }
 
 
+  private async ensureProgramSessionStates(device: RunningDevice): Promise<void> {
+    if (!featureUid(device, LATEST_PROGRAM_SESSION)) return;
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionJson`, "Last program session (original JSON payload)", "", "json");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionReceivedAt`, "Last program session received at (not program end time)", "", "date");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionDecodedJson`, "Decoded last program session", "", "json");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionStart`, "Last session start (appliance timestamp)", "", "date");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionEnd`, "Last session end (appliance timestamp)", "", "date");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionDuration`, "Last session duration", 0, "value.interval", false, { unit: "s" });
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionCounter`, "Last session counter (appliance supplied)", 0, "value");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionProgram`, "Last sequence program key", "", "text");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionProgram_de`, "Last sequence program display name", "", "text");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionEndTrigger`, "Last sequence end trigger", "", "text");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionEndTrigger_de`, "Last sequence end trigger (German)", "", "text");
+  }
+
+  private async writeProgramSession(device: RunningDevice, raw: unknown): Promise<void> {
+    const json = serializeProgramSession(raw);
+    if (json === undefined) return;
+    await this.ensureProgramSessionStates(device);
+    const decoded = decodeProgramSession(raw, device.profile.featureMapping);
+    const base = `${device.baseId}.program`;
+    await this.setState(`${base}.lastSessionDecodedJson`, decoded ? JSON.stringify(decoded) : "", true);
+    await this.setState(`${base}.lastSessionStart`, decoded?.start ?? "", true);
+    await this.setState(`${base}.lastSessionEnd`, decoded?.end ?? "", true);
+    await this.setState(`${base}.lastSessionDuration`, decoded?.durationSeconds ?? null, true);
+    await this.setState(`${base}.lastSessionCounter`, decoded?.counter ?? null, true);
+    await this.setState(`${base}.lastSessionProgram`, decoded?.program ?? "", true);
+    await this.setState(`${base}.lastSessionProgram_de`, decoded?.program_de ?? "", true);
+    await this.setState(`${base}.lastSessionEndTrigger`, decoded?.endTrigger ?? "", true);
+    await this.setState(`${base}.lastSessionEndTrigger_de`, decoded?.endTrigger_de ?? "", true);
+    await this.setState(`${base}.lastSessionJson`, json, true);
+    await this.setState(`${base}.lastSessionReceivedAt`, new Date().toISOString(), true);
+  }
+
   private async ensureEventSummaryStates(device: RunningDevice): Promise<void> {
     await this.ensureStateObject(`${device.baseId}.status.eventSummary_de`, "Active event summary (German)", "", "text");
     await this.ensureStateObject(`${device.baseId}.status.activeEventsJson`, "Active events JSON", "[]", "json");
@@ -896,12 +933,83 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     const items = activeEventSummaryItems(device.eventValuesByFeature);
     await this.setState(`${device.baseId}.status.eventSummary_de`, activeEventSummaryTextDe(items), true);
     await this.setState(`${device.baseId}.status.activeEventsJson`, JSON.stringify(items), true);
+    await this.updateEventActions(device);
+  }
+
+  private async prepareEventActions(device: RunningDevice): Promise<void> {
+    await this.ensureStateObject(`${device.baseId}.status.eventActionsJson`, "Active events and allowed actions", "[]", "json");
+    for (const feature of [ACKNOWLEDGE_EVENT, REJECT_EVENT]) {
+      const uid = featureUid(device, feature);
+      if (!uid) continue;
+      const id = `${device.baseId}.commands.${feature.split(".").pop()}`;
+      await this.ensureStateObject(id, `${feature} (exact event feature name)`, "", "text", isFeatureWritable(device, uid, true));
+      await this.setState(id, "", true);
+      this.registerWritableState(device, id, Number.parseInt(uid, 16), feature, "eventAction");
+    }
+    await this.updateEventActions(device);
+  }
+
+  private async updateEventActions(device: RunningDevice): Promise<void> {
+    await this.ensureStateObject(`${device.baseId}.status.eventActionsJson`, "Active events and allowed actions", "[]", "json");
+    const items = device.connected ? eventActionItems(device) : [];
+    await this.setState(`${device.baseId}.status.eventActionsJson`, JSON.stringify(items), true);
+    const summary = eventAcknowledgementSummary(items);
+    await this.ensureStateObject(`${device.baseId}.status.acknowledgeableEventCount`, "Pending simple event acknowledgements", 0, "value");
+    await this.ensureStateObject(`${device.baseId}.status.acknowledgeableEventsText_de`, "Pending acknowledgement texts (German)", "", "text");
+    await this.setState(`${device.baseId}.status.acknowledgeableEventCount`, summary.count, true);
+    await this.setState(`${device.baseId}.status.acknowledgeableEventsText_de`, summary.text_de, true);
+  }
+
+  private async prepareProfileDiagnostics(device: RunningDevice): Promise<void> {
+    await this.ensureChannel(`${device.baseId}.diagnostics`, "Shareable profile diagnostics");
+    const id = `${device.baseId}.diagnostics.ExportProfile`;
+    await this.ensureCommandStateObject(id, "Export profile capabilities (no key, IV or network identifiers)");
+    await this.setState(id, false, true);
+    await this.ensureStateObject(`${device.baseId}.diagnostics.profileJson`, "Profile and live capability report", "", "json");
+    this.registerWritableState(device, id, 0, "ExportProfile", "diagnosticExport");
+  }
+
+  private async refreshPowerControl(device: RunningDevice): Promise<void> {
+    const uid = featureUid(device, POWER_STATE_FEATURE);
+    if (uid) {
+      const stateId = `${device.baseId}.settings.PowerState`;
+      const writable = !!(resolvePowerAction(device, true) || resolvePowerAction(device, false));
+      await this.ensureStateObject(stateId, POWER_STATE_FEATURE, false, "switch", writable);
+      // Keep the handler registered for safe rejection of stale external writes.
+      this.registerWritableState(device, stateId, Number.parseInt(uid, 16), POWER_STATE_FEATURE, "value");
+    }
+    const commandUid = featureUid(device, MAINS_POWER_OFF);
+    if (commandUid) {
+      const commandId = `${device.baseId}.commands.MainsPowerOff`;
+      await this.ensureStateObject(commandId, MAINS_POWER_OFF, false, "button", isFeatureWritable(device, commandUid, true));
+      this.registerWritableState(device, commandId, Number.parseInt(commandUid, 16), MAINS_POWER_OFF, "command");
+    }
+  }
+
+  private async writePowerRequest(device: RunningDevice, writableState: WritableState, value: ioBroker.StateValue): Promise<void> {
+    try {
+      const requested = powerRequest(value);
+      if (requested === undefined) throw new Error("Invalid power request; use true or false");
+      const action = resolvePowerAction(device, requested);
+      if (!action) throw new Error("Requested PowerState is not writable/available for this appliance");
+      if (!device.connected || !device.client) throw new Error("Device is not connected");
+      this.log.info(`${device.profile.haId}: writing ${action.feature} = ${JSON.stringify(action.value)}`);
+      await device.client.writeValue(action.uid, action.value);
+    } catch (error) {
+      this.log.warn(`${device.profile.haId}: writing PowerState failed: ${String(error)}`);
+      await this.setState(`${device.baseId}.info.lastError`, String(error), true);
+    } finally {
+      // Acknowledge only observed telemetry; a command may shut down the connection
+      // before a response arrives. Do not invent a successful power transition.
+      const observed = device.stateValuesByFeature.get(POWER_STATE_FEATURE);
+      if (typeof observed === "boolean") await this.setState(writableState.stateId, observed, true);
+    }
   }
 
   private async prepareCommandObjects(device: RunningDevice): Promise<void> {
     device.blockedCommands = [];
     for (const [uid, featureName] of Object.entries(device.profile.featureMapping.featuresByUid)) {
-      if (!featureName.includes(".Command.")) continue;
+      if (!featureName.includes(".Command.") || featureName === MAINS_POWER_OFF || isEventActionCommand(featureName)) continue;
       if (this.isDangerousCommand(featureName)) {
         device.blockedCommands.push(featureName);
         continue;
@@ -941,6 +1049,8 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     }
 
     device.connecting = true;
+    device.liveFeatureDescriptions?.clear();
+    device.eventValuesByFeature.clear();
     if (device.reconnectTimer) {
       clearTimeout(device.reconnectTimer);
       device.reconnectTimer = undefined;
@@ -970,6 +1080,8 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     device.client = client;
 
     try {
+      await this.refreshPowerControl(device);
+      await this.prepareEventActions(device);
       await client.connect();
       if (this.unloaded) {
         if (device.client === client) device.client = undefined;
@@ -1038,13 +1150,48 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     if (!writableState) return;
     const resetCommandState = writableState.kind === "command" || writableState.kind === "startProgram" || writableState.kind === "startProgramWithOptions";
     const device = this.devices.get(writableState.deviceHaId);
-    if (!device?.client) {
+    if (device && writableState.kind === "diagnosticExport") {
+      try {
+        if (state.val === true) {
+          const report = profileDiagnosticReport(device);
+          await this.setState(`${device.baseId}.diagnostics.profileJson`, JSON.stringify(report), true);
+          this.log.info(`${device.profile.haId}: profile diagnostics exported (${report.features.length} features)`);
+        }
+      } finally {
+        await this.setState(writableState.stateId, false, true);
+      }
+      return;
+    }
+    if (device && writableState.kind === "eventAction") {
+      try {
+        if (state.val === "") return;
+        if (!device.connected || !device.client) throw new Error("Device is not connected");
+        const action = resolveEventAction(device, writableState.featureName === ACKNOWLEDGE_EVENT ? "acknowledge" : "reject", state.val);
+        if (!action) throw new Error("Event action not available or blocked; use an exact active feature from status.eventActionsJson");
+        this.log.info(`${device.profile.haId}: ${writableState.featureName} for ${action.feature}`);
+        await device.client.writeValue(action.uid, action.value);
+      } catch (error) {
+        this.log.warn(`${device.profile.haId}: event action failed: ${String(error)}`);
+        await this.setState(`${device.baseId}.info.lastError`, String(error), true);
+      } finally {
+        await this.setState(writableState.stateId, "", true);
+      }
+      return;
+    }
+    if (device && writableState.featureName === POWER_STATE_FEATURE) {
+      await this.writePowerRequest(device, writableState, state.val);
+      return;
+    }
+    if (!device?.client || !device.connected) {
       this.log.warn(`${relativeId}: cannot write ${writableState.featureName}, device is not connected`);
       if (resetCommandState) await this.resetCommandState(writableState);
       return;
     }
 
     try {
+      if (writableState.featureName === MAINS_POWER_OFF && !isFeatureWritable(device, normalizeUid(writableState.uid) ?? "", true)) {
+        throw new Error("MainsPowerOff is not currently writable/available");
+      }
       const rawValue = await this.valueForWrite(device, writableState, state.val);
       if (rawValue === undefined) {
         if (resetCommandState) await this.resetCommandState(writableState);
@@ -1120,7 +1267,6 @@ class HomeconnectLocalAdapter extends utils.Adapter {
       }
       return rawUid;
     }
-    if (writableState.uid === POWER_STATE_UID_NUMBER) return stateValueToPowerBoolean(value) ? POWER_STATE_ON : POWER_STATE_OFF;
     return stateValueToRaw(device.profile, writableState.uid, value);
   }
 
@@ -1214,6 +1360,8 @@ class HomeconnectLocalAdapter extends utils.Adapter {
         if (isReadOnlyProgramOption(featureName)) continue;
         const programOptionWritable = isProgramOptionDescriptionWritable(programOption);
         const normalizedUid = normalizeUid(uid) ?? uid;
+        if (device.liveFeatureDescriptions?.get(normalizedUid)?.available === false) continue;
+        if (fullOptionSetRequired(device) && device.readOnlyUids.has(normalizedUid)) continue;
         if (!device.writableUids.has(normalizedUid) && !programOptionWritable) continue;
         if (!device.rawValuesByFeature.has(featureName) && !device.stateValuesByFeature.has(featureName)) continue;
 
@@ -1225,7 +1373,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
           : stateValue === undefined
             ? undefined
             : stateValueToRaw(device.profile, numericUid, stateValue);
-        if (!shouldSendAutomaticStartOption(featureName, rawValue, programOption.default)) {
+        if (!shouldSendAutomaticStartOption(featureName, rawValue, programOption.default, fullOptionSetRequired(device))) {
           if (rawValue !== undefined && rawValue !== null && rawValue !== "") skippedDefaults.push({ uid: numericUid, value: rawValue });
           continue;
         }
@@ -1260,7 +1408,6 @@ class HomeconnectLocalAdapter extends utils.Adapter {
   }
 
   private normalizeWrittenAckValue(writableState: WritableState, rawValue: unknown): ioBroker.StateValue {
-    if (writableState.uid === POWER_STATE_UID_NUMBER) return Number(rawValue) === POWER_STATE_ON;
     if (writableState.featureName === SELECTED_PROGRAM_FEATURE || writableState.featureName === ACTIVE_PROGRAM_FEATURE) {
       return this.programKeyFromRaw(writableState, rawValue) ?? toStateValue(rawValue);
     }
@@ -1300,7 +1447,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     void this.updateGlobalConnectionState().catch(setStateError => {
       if (!this.unloaded) this.log.debug(`Updating global connection state failed: ${String(setStateError)}`);
     });
-    const seconds = Math.max(5, Number(this.currentConfig.reconnectInterval ?? 30));
+    const seconds = reconnectDelaySeconds(this.currentConfig.reconnectInterval, device.reconnectFailures, error?.message);
     device.reconnectTimer = setTimeout(() => {
       device.reconnectTimer = undefined;
       if (this.unloaded) return;
@@ -1395,6 +1542,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     await this.updateGlobalConnectionState();
     await this.updateEffectivePowerState(device);
     await this.updateStartAvailability(device);
+    await this.updateEventActions(device);
   }
 
   private async handleDeviceMessage(device: RunningDevice, message: HcMessage): Promise<void> {
@@ -1416,6 +1564,8 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     for (const value of device.mapper.valuesFromMessageData(data)) {
       const uid = normalizeUid(value.uid);
       if (!uid) continue;
+      const live = device.liveFeatureDescriptions ??= new Map();
+      live.set(uid, mergeFeatureDescription(live.get(uid), value));
       const access = normalizedAccess(value.access);
       const targetFeature = device.profile.featureMapping.featuresByUid[uid];
       const execution = typeof value.execution === "string" ? value.execution : undefined;
@@ -1434,16 +1584,25 @@ class HomeconnectLocalAdapter extends utils.Adapter {
       const target = device.mapper.toStateTarget({ uid, value: "" });
       if (!target) continue;
       const stateId = `${device.baseId}.${target.id}`;
+      if (isEventActionCommand(target.name)) {
+        await this.prepareEventActions(device);
+        continue;
+      }
+      if (target.name === POWER_STATE_FEATURE || target.name === MAINS_POWER_OFF) {
+        await this.refreshPowerControl(device);
+        continue;
+      }
       if (target.category === "commands") {
         await this.prepareWritableCommandState(device, stateId, target);
         continue;
       }
       const writable = this.canWriteTarget(device, target);
-      await this.ensureStateObject(stateId, target.name, this.initialTargetValue(target), target.uid === POWER_STATE_UID ? "switch" : undefined, writable, this.commonMetadata(device, target, value));
+      await this.ensureStateObject(stateId, target.name, this.initialTargetValue(target), target.name === POWER_STATE_FEATURE ? "switch" : undefined, writable, this.commonMetadata(device, target, value));
       if (writable) this.registerWritableState(device, stateId, this.uidStringToNumber(uid) ?? Number(uid), target.name, "value");
       if (target.name === SELECTED_PROGRAM_FEATURE || target.name === ACTIVE_PROGRAM_FEATURE) await this.prepareRootProgramAliasObjects(device);
     }
     await this.updateStartAvailability(device);
+    await this.updateEventActions(device);
   }
 
   private async writeRoValue(device: RunningDevice, value: RoValue): Promise<void> {
@@ -1451,17 +1610,23 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     if (!target) return;
     const stateId = `${device.baseId}.${target.id}`;
     if (target.category === "commands") {
-      await this.prepareWritableCommandState(device, stateId, target);
+      if (isEventActionCommand(target.name)) {
+        await this.prepareEventActions(device);
+        return;
+      }
+      if (target.name === MAINS_POWER_OFF) await this.refreshPowerControl(device);
+      else await this.prepareWritableCommandState(device, stateId, target);
       await this.setState(stateId, false, true);
       return;
     }
     const normalizedValue = this.normalizeTargetValue(device, target);
     const isWritable = this.canWriteTarget(device, target);
-    await this.ensureStateObject(stateId, target.name, normalizedValue, target.uid === POWER_STATE_UID ? "switch" : undefined, isWritable, this.commonMetadata(device, target, value));
+    await this.ensureStateObject(stateId, target.name, normalizedValue, target.name === POWER_STATE_FEATURE ? "switch" : undefined, isWritable, this.commonMetadata(device, target, value));
     await this.setState(stateId, normalizedValue, true);
     await this.writeEnumCompanionStates(device, target);
     device.stateValuesByFeature.set(target.name, normalizedValue);
     device.rawValuesByFeature.set(target.name, target.rawValue);
+    if (target.name === LATEST_PROGRAM_SESSION) await this.writeProgramSession(device, target.rawValue);
     if (target.category === "events") device.eventValuesByFeature.set(target.name, normalizedValue);
     this.updateProgramOptionContextMarker(device, target);
     await this.writeRootProgramAliasValues(device, target, normalizedValue);
@@ -1647,7 +1812,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
   }
 
   private canWriteTarget(device: RunningDevice, target: StateTarget): boolean {
-    if (target.uid === POWER_STATE_UID) return true;
+    if (target.name === POWER_STATE_FEATURE) return !!(resolvePowerAction(device, true) || resolvePowerAction(device, false));
     if (target.name === SELECTED_PROGRAM_FEATURE) return true;
     if (target.name === ACTIVE_PROGRAM_FEATURE) return true;
     if (target.category === "options") {
@@ -1662,14 +1827,14 @@ class HomeconnectLocalAdapter extends utils.Adapter {
   }
 
   private initialTargetValue(target: StateTarget): ioBroker.StateValue {
-    if (target.uid === POWER_STATE_UID) return false;
+    if (target.name === POWER_STATE_FEATURE) return false;
     if (target.name === ACTIVE_PROGRAM_FEATURE || target.name === SELECTED_PROGRAM_FEATURE) return "";
     if (this.isProgramProgress(target)) return 0;
     return "";
   }
 
   private normalizeTargetValue(device: RunningDevice, target: StateTarget): ioBroker.StateValue {
-    if (target.uid === POWER_STATE_UID) return Number(target.rawValue) === POWER_STATE_ON;
+    if (target.name === POWER_STATE_FEATURE) return powerLabel(device, target.rawValue)?.toLowerCase() === "on";
     if (target.name === ACTIVE_PROGRAM_FEATURE || target.name === SELECTED_PROGRAM_FEATURE) {
       if (target.rawValue === 0 || target.rawValue === null || target.rawValue === undefined) return "";
       if (typeof target.value === "string" && target.value.includes(".Program.")) return target.value;
@@ -1703,7 +1868,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
   }
 
   private async prepareWritableCommandState(device: RunningDevice, stateId: string, target: StateTarget): Promise<void> {
-    if (this.isDangerousCommand(target.name)) return;
+    if (this.isDangerousCommand(target.name) || isEventActionCommand(target.name)) return;
     await this.ensureCommandStateObject(stateId, target.name);
     const numericUid = this.uidStringToNumber(target.uid);
     if (numericUid !== undefined) this.registerWritableState(device, stateId, numericUid, target.name, "command");

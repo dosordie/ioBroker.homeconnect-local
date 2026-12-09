@@ -2,9 +2,25 @@
   "_id": "homeconnect-local",
   "common": {
     "name": "homeconnect-local",
-    "version": "0.0.18",
+    "version": "0.1.0",
     "icon": "homeconnect-local.svg",
     "news": {
+      "0.1.0": {
+        "en": "Device-aware power control, improved reconnect handling, profile import, event acknowledgement, shareable diagnostics and decoded program session summaries.",
+        "de": "Gerätespezifische Leistungssteuerung, robustere Wiederverbindung, Profilimport, Meldungsquittierung, teilbare Diagnose und entschlüsselte Programmzusammenfassungen."
+      },
+      "0.0.21": {
+        "en": "Profile-aware event acknowledgement and rejection, shareable capability diagnostics and bounded AES messages.",
+        "de": "Profilbasierte Ereignisquittierung und Ablehnung, teilbare Gerätediagnose und begrenzte AES-Nachrichtengröße."
+      },
+      "0.0.20": {
+        "en": "Profile downloader v2 archive compatibility, in-memory ZIP import and native consumption/load units.",
+        "de": "Profil-Downloader-v2-Kompatibilität, ZIP-Import im Speicher und korrekte Einheiten für Verbrauch und Beladung."
+      },
+      "0.0.19": {
+        "en": "Device-specific PowerState and MainsPowerOff handling, protocol robustness and fullOptionSet-aware start options.",
+        "de": "Gerätespezifische PowerState- und MainsPowerOff-Behandlung, robustere Protokollkommunikation und fullOptionSet-Startoptionen."
+      },
       "0.0.18": {
         "en": "Improves appliance configuration and exposes the power recovery switch command as a boolean ioBroker state for Node-RED.",
         "de": "Verbessert die Gerätekonfiguration und stellt den Netzschalter-Befehl für die Power-Recovery als booleschen ioBroker-State bereit."

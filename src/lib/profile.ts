@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 import AdmZip from "adm-zip";
@@ -12,6 +11,7 @@ interface ProfileFiles {
   jsonPath: string;
   profile: ApplianceProfileJson;
   profileFile?: string;
+  readDocument?: (fileName: string) => string | undefined;
 }
 
 export function loadProfiles(profilePath: string): ApplianceProfile[] {
@@ -26,7 +26,7 @@ export function loadProfiles(profilePath: string): ApplianceProfile[] {
     profileFiles.push(...findProfileJsonFiles(profilePath));
     profileFiles.push(...findZipProfileFiles(profilePath));
   } else if (stat.isFile() && profilePath.toLowerCase().endsWith(".zip")) {
-    profileFiles.push(...findProfileJsonFiles(extractZipToTemp(profilePath), profilePath));
+    profileFiles.push(...readZipProfileFiles(profilePath));
   } else if (stat.isFile() && profilePath.toLowerCase().endsWith(".json")) {
     profileFiles.push(...findProfileJsonFiles(path.dirname(profilePath)));
   } else {
@@ -36,11 +36,44 @@ export function loadProfiles(profilePath: string): ApplianceProfile[] {
   return deduplicateProfiles(profileFiles).map(loadProfileFromFiles);
 }
 
-function extractZipToTemp(zipPath: string): string {
-  const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), "iobroker-homeconnect-local-"));
+function safeRelativeName(name: string): string | undefined {
+  const normalized = name.replace(/\\/g, "/");
+  if (!normalized || normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized) || normalized.split("/").includes("..")) return undefined;
+  return path.posix.normalize(normalized);
+}
+
+function readZipProfileFiles(zipPath: string): ProfileFiles[] {
   const zip = new AdmZip(zipPath);
-  zip.extractAllTo(targetDir, true);
-  return targetDir;
+  const entries = zip.getEntries().flatMap(entry => {
+    const name = safeRelativeName(entry.entryName);
+    return !entry.isDirectory && name ? [{ entry, name }] : [];
+  });
+  const result: ProfileFiles[] = [];
+  for (const { entry, name } of entries) {
+    if (!name.toLowerCase().endsWith(".json")) continue;
+    try {
+      const profile = JSON.parse(zip.readAsText(entry)) as ApplianceProfileJson;
+      if (!profile.haId || !profile.key) continue;
+      const base = path.posix.dirname(name);
+      const readDocument = (fileName: string): string | undefined => {
+        const requested = safeRelativeName(fileName);
+        if (!requested) return undefined;
+        const expected = path.posix.join(base, requested);
+        const exact = entries.filter(item => item.name === expected);
+        if (exact.length === 1) return zip.readAsText(exact[0].entry);
+        if (exact.length > 1) return undefined;
+        // The v2 downloader preserves the archive's original entry names.
+        // Match a uniquely named appliance document even if the vendor placed it
+        // in a subdirectory; never choose arbitrarily between two matching files.
+        const byName = entries.filter(item => path.posix.basename(item.name) === path.posix.basename(requested));
+        return byName.length === 1 ? zip.readAsText(byName[0].entry) : undefined;
+      };
+      result.push({ baseDir: base, jsonPath: name, profile, profileFile: zipPath, readDocument });
+    } catch {
+      // Ignore unrelated JSON and unreadable individual entries.
+    }
+  }
+  return result;
 }
 
 function findZipProfileFiles(baseDir: string): ProfileFiles[] {
@@ -48,7 +81,7 @@ function findZipProfileFiles(baseDir: string): ProfileFiles[] {
 
   for (const filePath of findFiles(baseDir, file => file.toLowerCase().endsWith(".zip"))) {
     try {
-      result.push(...findProfileJsonFiles(extractZipToTemp(filePath), filePath));
+      result.push(...readZipProfileFiles(filePath));
     } catch {
       // Ignore non-profile or broken ZIP files in the configured profile directory.
     }
@@ -110,16 +143,15 @@ function deduplicateProfiles(files: ProfileFiles[]): ProfileFiles[] {
 function loadProfileFromFiles(files: ProfileFiles): ApplianceProfile {
   const { baseDir, profile } = files;
 
-  const featureMappingPath = profile.featureMappingFileName ? path.join(baseDir, profile.featureMappingFileName) : undefined;
-  const deviceDescriptionPath = profile.deviceDescriptionFileName ? path.join(baseDir, profile.deviceDescriptionFileName) : undefined;
-
-  const featureMappingXml = featureMappingPath && fs.existsSync(featureMappingPath)
-    ? fs.readFileSync(featureMappingPath, "utf8")
-    : "";
-
-  const deviceDescriptionXml = deviceDescriptionPath && fs.existsSync(deviceDescriptionPath)
-    ? fs.readFileSync(deviceDescriptionPath, "utf8")
-    : "";
+  const readDocument = (fileName: string): string => {
+    const safeName = safeRelativeName(fileName);
+    if (!safeName) return "";
+    if (files.readDocument) return files.readDocument(safeName) ?? "";
+    const filePath = path.join(baseDir, safeName);
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile() ? fs.readFileSync(filePath, "utf8") : "";
+  };
+  const featureMappingXml = readDocument(profile.featureMappingFileName ?? `${profile.haId}_FeatureMapping.xml`);
+  const deviceDescriptionXml = readDocument(profile.deviceDescriptionFileName ?? `${profile.haId}_DeviceDescription.xml`);
 
   return {
     haId: profile.haId,

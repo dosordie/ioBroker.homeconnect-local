@@ -22,7 +22,9 @@ function booleanValue(value: unknown): boolean | undefined {
 
 export function mergeFeatureDescription(previous: FeatureDescription | undefined, change: Record<string, unknown>): FeatureDescription {
   const next = { ...previous };
-  if (typeof change.access === "string" && change.access.trim()) next.access = change.access;
+  for (const key of ["access", "handling", "level"] as const) {
+    if (typeof change[key] === "string" && change[key].trim()) next[key] = change[key];
+  }
   for (const key of ["available", "fullOptionSet"] as const) {
     const value = booleanValue(change[key]);
     if (value !== undefined) next[key] = value;

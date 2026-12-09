@@ -56,7 +56,7 @@ export function shouldHeartbeatDevice(device: RunningDevice, now = Date.now(), m
   return now - lastRxAt >= maxIdleMs;
 }
 
-export type WritableStateKind = "value" | "command" | "startProgram" | "startProgramWithOptions" | "startProgramName";
+export type WritableStateKind = "diagnosticExport" | "eventAction" | "value" | "command" | "startProgram" | "startProgramWithOptions" | "startProgramName";
 
 export interface WritableState {
   deviceHaId: string;

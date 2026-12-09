@@ -7,7 +7,7 @@ export async function ensureDiagnosticStates(adapter: ioBroker.Adapter, device: 
   for (const [id, type] of Object.entries({
     "network.json": "json", "network.type": "text", "network.ssid": "text", "network.status": "text", "network.euiAddress": "text", "network.ipv4Address": "text", "network.ipv4Gateway": "text", "network.ipv4DnsServer": "text", "network.ipv6Address": "text",
   })) await ensureStateObject(adapter, `${baseId}.${id}`, id, "", type);
-  await ensureStateObject(adapter, `${baseId}.network.rssi`, "RSSI", 0, "value");
+  await ensureStateObject(adapter, `${baseId}.network.rssi`, "RSSI", 0, "value", false, { unit: "dBm" });
   await ensureStateObject(adapter, `${baseId}.network.configured`, "Configured", false, "indicator");
   await ensureStateObject(adapter, `${baseId}.network.primary`, "Primary interface", false, "indicator");
   await ensureStateObject(adapter, `${baseId}.network.ipv4PrefixSize`, "IPv4 prefix size", 0, "value");

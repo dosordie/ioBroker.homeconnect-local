@@ -8,7 +8,7 @@ Local LAN adapter for Bosch, Siemens and other BSH Home Connect appliances.
 
 The adapter talks to Home Connect appliances directly in the local network instead of using the Home Connect cloud API during runtime. It uses local appliance profiles containing the device key, feature mapping and device description.
 
-> **Project status:** experimental but already usable for local monitoring and selected local control/write tests. The object schema can still change while the adapter is developed.
+> **Project status:** usable for local monitoring and supported local control. Version 0.1.0 is a pre-1.0 development release; device-specific compatibility and the object schema may still evolve.
 
 ## Current project status
 
@@ -470,3 +470,37 @@ The Rust rewrite of [Home Connect Profile Downloader](https://github.com/brueste
 Newer device features are still discovered from each appliance's own XML and live values, rather than fabricated. Native units for cumulative energy (Wh), water/detergent/softener (ml), laundry load/recommendation (g), and peak spin speed (rpm) follow [HomeConnect Local HASS](https://github.com/chris-mc1/homeconnect_local_hass/tree/dev/custom_components/homeconnect_ws/entity_descriptions). The adapter does not rescale values. Hob EnergyConsumptionIndication is a setting, not a measured energy quantity. MachineCare remaining runs, EcoDry and iDos enum values are available only when the appliance actually reports them.
 
 [go-homeconnect2mqtt v0.20.1](https://github.com/SukramJ/go-homeconnect2mqtt/releases/tag/v0.20.1) documents that some appliances expect identity fields in the order deviceType, deviceName, deviceID. Our serializer already uses that order; a regression test now protects it. No speculative field changes were required.
+
+### 0.0.21 development: event actions and profile diagnostics
+
+Inspired by [HomeConnect Local HASS](https://github.com/chris-mc1/homeconnect_local_hass/tree/dev) and [HomeConnect WebSocket](https://github.com/chris-mc1/homeconnect_websocket/blob/main/src/homeconnect_websocket/entities.py), `status.eventActionsJson` lists active events with their handling mode, severity and currently permitted actions. To explicitly acknowledge or reject an event, write its exact `feature` string from that list to `commands.AcknowledgeEvent` or `commands.RejectEvent` (ack=false). These two former generic boolean command states are now string inputs; the actual protocol expects a numeric event UID, not true. The adapter verifies presence, declared handling and command access/availability and never automatically acknowledges events. Critical/alert, software update and sensitive local confirmation events are blocked. Reject is allowed only for decision events. The command input is cleared after the attempt; the device's own event telemetry remains authoritative. No changes to the existing event summary states.
+
+For issue reports, set `diagnostics.ExportProfile` to true (ack=false), then copy `diagnostics.profileJson`. This is a deliberately restricted capabilities report with model, enum maps, static/live access, availability and handling, excluding profile secrets, network addresses, raw messages, serial numbers and arbitrary raw text. Review before sharing. The report is available offline; enum telemetry is only included when connected. The original XML archives remain local.
+
+The AES transport now bounds outgoing plaintext at 1 MiB and incoming frames at 1 MiB plus encryption overhead, inspired by [go-homeconnect2mqtt v0.20.1](https://github.com/SukramJ/go-homeconnect2mqtt/releases/tag/v0.20.1). Wi-Fi RSSI has dBm metadata. Real-device event actions still need testing.
+
+#### Latest program session and visualization helpers
+
+Devices declaring `BSH.Common.Status.ProgramSessionSummary.Latest` get `program.lastSessionJson` and `program.lastSessionReceivedAt`. The latter records receipt time, not the end of the program. The original value is preserved as JSON when actually supplied by a normal mandatory snapshot or notification; an empty/null report does not erase the last received session. No additional polling or speculative field/unit decoding. The existing `status.ProgramSessionSummary.Latest` remains present when reported. If no data is received, the new states remain unpopulated.
+
+For Node-RED/visualizations, `status.acknowledgeableEventCount` and `status.acknowledgeableEventsText_de` describe currently allowed simple acknowledgements (not decisions). Use `status.eventActionsJson` for the individual feature names and `commands.AcknowledgeEvent` for explicit acknowledgement. Do not send true to the string command. The device's feedback determines whether an event is still pending.
+
+The observed dishwasher session schema (start, end, counter, sequence/configuration/options/details) is now decoded using each appliance's own UID and enum mapping. `program.lastSessionDecodedJson` retains every decoded sequence with raw values, including unknown UIDs. Convenience states: `lastSessionStart`, `lastSessionEnd`, `lastSessionDuration` (seconds), `lastSessionCounter`, `lastSessionProgram` and `lastSessionProgram_de`, `lastSessionEndTrigger` and `lastSessionEndTrigger_de`. Program and end trigger refer to the final sequence; all sequences remain in the JSON. Timestamps retain the device's timezone offset; receipt time is separate. Unknown fields or invalid dates are not fabricated; duration/counter are null when unavailable. No consumption estimates are derived. Use the appliance-supplied counter to deduplicate repeat snapshots rather than counting receipt timestamps.
+
+
+## 0.1.0 — 2026-12-09
+
+Consolidates the development versions 0.0.19–0.0.21 since 0.0.18.
+
+- Profile-aware PowerState and MainsPowerOff, including live access and availability.
+- More robust handshake, snapshot recovery and reconnect backoff.
+- fullOptionSet-aware program starts.
+- Profile downloader v2 compatibility and in-memory ZIP import.
+- Correct native units for supported consumption and load features.
+- Explicit event acknowledgement/rejection with safety checks and visualization states.
+- Shareable profile capability diagnostics without connection secrets.
+- Bounded AES messages.
+- Last program session raw and decoded states on appliances reporting them.
+- Regression tests for these features.
+
+Existing profiles can be reused. Program session summaries depend on appliance support. Event commands now take an exact feature name rather than a boolean. PowerState writes are restricted to supported, currently writable actions. Recovery remains opt-in. This is a pre-1.0 adapter; device-specific compatibility and real-world write support are not guaranteed.

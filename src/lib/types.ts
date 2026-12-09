@@ -43,6 +43,8 @@ export interface FeatureDescription {
   min?: number;
   max?: number;
   fullOptionSet?: boolean;
+  handling?: string;
+  level?: string;
 }
 
 export interface ProgramOptionDescription {

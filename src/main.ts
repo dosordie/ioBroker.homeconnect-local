@@ -26,7 +26,7 @@ import { durationToSeconds, isTruthyWrite, parseJsonObject, stateValueToRaw, toS
 import { mergeStartOptionValues, shouldSendAutomaticStartOption } from "./lib/startOptions";
 import { evaluateStartAvailability, StartAvailability } from "./lib/startAvailability";
 import { evaluateEffectivePowerState, POWER_STATE_FEATURE } from "./lib/effectivePowerState";
-import { featureDescription, featureUid, fullOptionSetRequired, isFeatureWritable, MAINS_POWER_OFF, mergeFeatureDescription, powerLabel, powerRequest, resolvePowerAction } from "./lib/powerControl";
+import { featureUid, fullOptionSetRequired, isFeatureWritable, MAINS_POWER_OFF, mergeFeatureDescription, powerLabel, powerRequest, resolvePowerAction } from "./lib/powerControl";
 import { evaluateHobZoneSummary, isHobZoneFeature } from "./lib/hobActiveZones";
 import { hasWritableProgramOption, isProgramOptionDescriptionWritable, isReadOnlyProgramOption, isWritableAccess, normalizedAccess } from "./lib/optionWriteability";
 import { AdapterNativeConfig, ApplianceProfile, ConfiguredDevice, HcMessage, RoValue, StateTarget } from "./lib/types";
@@ -896,12 +896,13 @@ class HomeconnectLocalAdapter extends utils.Adapter {
 
   private async refreshPowerControl(device: RunningDevice): Promise<void> {
     const uid = featureUid(device, POWER_STATE_FEATURE);
-    if (!uid) return;
-    const stateId = `${device.baseId}.settings.PowerState`;
-    const writable = !!(resolvePowerAction(device, true) || resolvePowerAction(device, false));
-    await this.ensureStateObject(stateId, POWER_STATE_FEATURE, false, "switch", writable);
-    // Keep the handler registered for safe rejection of stale external writes.
-    this.registerWritableState(device, stateId, Number.parseInt(uid, 16), POWER_STATE_FEATURE, "value");
+    if (uid) {
+      const stateId = `${device.baseId}.settings.PowerState`;
+      const writable = !!(resolvePowerAction(device, true) || resolvePowerAction(device, false));
+      await this.ensureStateObject(stateId, POWER_STATE_FEATURE, false, "switch", writable);
+      // Keep the handler registered for safe rejection of stale external writes.
+      this.registerWritableState(device, stateId, Number.parseInt(uid, 16), POWER_STATE_FEATURE, "value");
+    }
     const commandUid = featureUid(device, MAINS_POWER_OFF);
     if (commandUid) {
       const commandId = `${device.baseId}.commands.MainsPowerOff`;
@@ -974,7 +975,6 @@ class HomeconnectLocalAdapter extends utils.Adapter {
 
     device.connecting = true;
     device.liveFeatureDescriptions?.clear();
-    await this.refreshPowerControl(device);
     if (device.reconnectTimer) {
       clearTimeout(device.reconnectTimer);
       device.reconnectTimer = undefined;
@@ -1004,6 +1004,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     device.client = client;
 
     try {
+      await this.refreshPowerControl(device);
       await client.connect();
       if (this.unloaded) {
         if (device.client === client) device.client = undefined;
@@ -1254,7 +1255,8 @@ class HomeconnectLocalAdapter extends utils.Adapter {
         if (isReadOnlyProgramOption(featureName)) continue;
         const programOptionWritable = isProgramOptionDescriptionWritable(programOption);
         const normalizedUid = normalizeUid(uid) ?? uid;
-        if (featureDescription(device, normalizedUid).available === false || device.readOnlyUids.has(normalizedUid)) continue;
+        if (device.liveFeatureDescriptions?.get(normalizedUid)?.available === false) continue;
+        if (fullOptionSetRequired(device) && device.readOnlyUids.has(normalizedUid)) continue;
         if (!device.writableUids.has(normalizedUid) && !programOptionWritable) continue;
         if (!device.rawValuesByFeature.has(featureName) && !device.stateValuesByFeature.has(featureName)) continue;
 

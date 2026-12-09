@@ -1290,3 +1290,12 @@ test("power description parsing keeps access, zero min and fullOptionSet", () =>
   assert.equal(result.featureDescriptionsByUid["0218"].available, false);
   assert.equal(result.featureDescriptionsByUid["0101"].fullOptionSet, true);
 });
+
+test("effective power state uses raw telemetry rather than a lossy boolean", () => {
+  const { evaluateEffectivePowerState } = require("../build/lib/effectivePowerState");
+  const device = effectivePowerDevice({
+    stateValuesByFeature: new Map([["BSH.Common.Setting.PowerState", false]]),
+    rawValuesByFeature: new Map([["BSH.Common.Setting.PowerState", 4]])
+  });
+  assert.equal(evaluateEffectivePowerState(device).effectivePowerState, "Standby");
+});

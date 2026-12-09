@@ -86,20 +86,20 @@ export class HomeConnectClient {
     this.attachSocketHandlers();
     this.handshaking = true;
     try {
-    await runHomeConnectHandshake({
-      appName: this.appName,
-      appId: this.appId,
-      initial,
-      getServiceVersions: () => this.serviceVersions,
-      send: message => this.send(message),
-      sendSync: (message, timeoutMs) => this.sendSync(message, timeoutMs),
-      forwardMessage: message => this.forwardMessage(message),
-      setServiceVersions: message => this.setServiceVersions(message),
-      log: this.log,
-    });
+      await runHomeConnectHandshake({
+        appName: this.appName,
+        appId: this.appId,
+        initial,
+        getServiceVersions: () => this.serviceVersions,
+        send: message => this.send(message),
+        sendSync: (message, timeoutMs) => this.sendSync(message, timeoutMs),
+        forwardMessage: message => this.forwardMessage(message),
+        setServiceVersions: message => this.setServiceVersions(message),
+        log: this.log,
+      });
 
-    if (this.closing || !this.handshaking) throw new Error("Connection closed during handshake");
-    this.connected = true;
+      if (this.closing || !this.handshaking) throw new Error("Connection closed during handshake");
+      this.connected = true;
     } finally {
       this.handshaking = false;
     }
@@ -362,6 +362,8 @@ export class HomeConnectClient {
 
   private handleSocketError(error: Error): void {
     this.log?.warn(`${this.logPrefix()}Home Connect socket error: ${error.message}`);
+    this.pendingResponses.rejectAll(error);
+    if (this.handshaking) this.handshaking = false;
     if (this.connected) {
       this.closeHandler?.(error);
     }

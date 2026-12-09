@@ -47,6 +47,7 @@ export class HomeConnectClient {
   private sid?: number;
   private lastMsgId?: number;
   private connected = false;
+  private handshaking = false;
   private closing = false;
   private socketHandlersAttached = false;
   private readonly initialSnapshotRetryTimers = new Map<string, NodeJS.Timeout>();
@@ -83,7 +84,8 @@ export class HomeConnectClient {
     this.lastMsgId = extractInitialMessageId(initial);
 
     this.attachSocketHandlers();
-
+    this.handshaking = true;
+    try {
     await runHomeConnectHandshake({
       appName: this.appName,
       appId: this.appId,
@@ -96,13 +98,18 @@ export class HomeConnectClient {
       log: this.log,
     });
 
+    if (this.closing || !this.handshaking) throw new Error("Connection closed during handshake");
     this.connected = true;
+    } finally {
+      this.handshaking = false;
+    }
   }
 
   public async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
     this.connected = false;
+    this.handshaking = false;
     this.clearInitialSnapshotRetries();
     this.detachSocketHandlers();
     this.pendingResponses.rejectAll(new Error("Home Connect client closed"));
@@ -118,6 +125,7 @@ export class HomeConnectClient {
       for (let attempt = 0; attempt <= INITIAL_READ_RETRIES; attempt += 1) {
         try {
           const response = await this.sendSync({ resource, action: "GET" }, 20000);
+          if (!Array.isArray(response.data)) throw new Error(`Malformed Home Connect JSON: missing snapshot array for ${resource}`);
           await this.forwardMessage(response);
           lastError = undefined;
           break;
@@ -160,6 +168,7 @@ export class HomeConnectClient {
     this.initialSnapshotRetryAttempts.set(resource, (this.initialSnapshotRetryAttempts.get(resource) ?? 0) + 1);
     try {
       const response = await this.sendSync({ resource, action: "GET" }, 20_000);
+      if (!Array.isArray(response.data)) throw new Error(`Malformed Home Connect JSON: missing snapshot array for ${resource}`);
       await this.forwardMessage(response);
       this.markInitialSnapshotReceived(resource);
       this.log?.info(`GET ${resource} background retry succeeded`);
@@ -220,7 +229,12 @@ export class HomeConnectClient {
     }, 20000);
   }
 
+  private assertCanSend(): void {
+    if (this.closing || (!this.connected && !this.handshaking)) throw new Error("Home Connect client is not connected");
+  }
+
   public async send(message: HcMessage): Promise<void> {
+    this.assertCanSend();
     const prepared = this.prepareMessage(message);
     const serialized = dumpMessage(prepared);
     this.log?.debug(`HC SEND ${serialized}`);
@@ -228,6 +242,7 @@ export class HomeConnectClient {
   }
 
   public async sendSync(message: HcMessage, timeoutMs = 15000): Promise<HcMessage> {
+    this.assertCanSend();
     const prepared = this.prepareMessage(message);
     if (prepared.msgID === undefined) {
       throw new Error("Message ID missing after prepareMessage");
@@ -238,7 +253,12 @@ export class HomeConnectClient {
     const responsePromise = this.pendingResponses.create(prepared.msgID, prepared.resource, timeoutMs);
     responsePromise.catch(() => undefined);
 
-    await this.socket.send(serialized);
+    try {
+      await this.socket.send(serialized);
+    } catch (error) {
+      this.pendingResponses.reject(prepared.msgID, error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    }
     const response = await responsePromise;
 
     if (response.code !== undefined && response.code !== 0) {
@@ -318,7 +338,8 @@ export class HomeConnectClient {
 
     this.frameHandler?.(message);
 
-    if (message.action === "RESPONSE") this.markInitialSnapshotReceived(message.resource);
+    if (message.action === "RESPONSE" && (message.code === undefined || message.code === 0) && Array.isArray(message.data) &&
+      (message.resource === "/ro/allDescriptionChanges" || message.resource === "/ro/allMandatoryValues")) this.markInitialSnapshotReceived(message.resource);
 
     if (message.action === "RESPONSE" && this.pendingResponses.resolve(message)) {
       return;
@@ -354,6 +375,8 @@ export class HomeConnectClient {
       this.log?.warn(`${this.logPrefix()}Home Connect socket closed: ${code} ${reason}`);
     }
     this.connected = false;
+    this.handshaking = false;
+    this.clearInitialSnapshotRetries();
     this.detachSocketHandlers();
     const error = new Error(message);
     this.pendingResponses.rejectAll(error);

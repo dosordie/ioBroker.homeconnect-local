@@ -1,6 +1,6 @@
 import { XMLParser } from "fast-xml-parser";
 
-import { FeatureMapping, ProgramOptionDescription } from "./types";
+import { FeatureDescription, FeatureMapping, ProgramOptionDescription } from "./types";
 import { normalizeUid } from "./ids";
 
 export function parseFeatureMapping(featureMappingXml: string, deviceDescriptionXml: string): FeatureMapping {
@@ -12,6 +12,7 @@ export function parseFeatureMapping(featureMappingXml: string, deviceDescription
       ...parseFeatureMappingEnumValues(featureMappingXml),
     },
     programOptionsByUid: parseProgramOptions(deviceDescriptionXml),
+    featureDescriptionsByUid: parseFeatureDescriptions(deviceDescriptionXml),
   };
 }
 
@@ -108,6 +109,27 @@ function parseFeatureMappingEnumValues(xml: string): Record<string, Record<strin
   return result;
 }
 
+
+function parseFeatureDescriptions(xml: string): Record<string, FeatureDescription> {
+  const parsed = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "", parseAttributeValue: false, parseTagValue: false }).parse(xml) as unknown;
+  const result: Record<string, FeatureDescription> = {};
+  visitXml(parsed, (name, element) => {
+    if (!["setting", "command", "activeprogram", "selectedprogram", "option"].includes(name.toLowerCase()) || !isXmlElement(element)) return;
+    // A program-specific option reference is not the global feature description.
+    const uid = uidFromElement(element, ["uid"]);
+    if (!uid) return;
+    const min = stringAttribute(element, "min");
+    const max = stringAttribute(element, "max");
+    result[uid] = {
+      access: stringAttribute(element, "access"),
+      available: booleanAttribute(element, "available"),
+      min: min !== undefined && min !== "" && Number.isFinite(Number(min)) ? Number(min) : undefined,
+      max: max !== undefined && max !== "" && Number.isFinite(Number(max)) ? Number(max) : undefined,
+      fullOptionSet: booleanAttribute(element, "fullOptionSet"),
+    };
+  });
+  return result;
+}
 
 function parseProgramOptions(xml: string): Record<string, ProgramOptionDescription[]> {
   const parsed = new XMLParser({

@@ -1238,3 +1238,55 @@ test("hob zone feature detection is generic and not UID based", () => {
   assert.equal(isHobZoneFeature(hobFeature("120", "PowerLevel")), true);
   assert.equal(isHobZoneFeature("Cooking.Hob.Status.Zone.120.Temperature"), false);
 });
+
+test("power control respects appliance enums, access, availability and range", () => {
+  const { resolvePowerAction, mergeFeatureDescription, powerRequest, powerLabel, fullOptionSetRequired } = require("../build/lib/powerControl");
+  const profile = { featureMapping: {
+    featuresByUid: { "021B": "BSH.Common.Setting.PowerState", "0218": "BSH.Common.Command.MainsPowerOff", "0101": "BSH.Common.Root.SelectedProgram" },
+    enumTypeByUid: { "021B": "0204" },
+    enumValuesByType: { "0204": { 0: "MainsOff", 2: "On", 3: "Standby" } },
+    featureDescriptionsByUid: { "021B": { access: "read", available: true, min: 0, max: 3 }, "0218": { access: "writeOnly", available: false }, "0101": { fullOptionSet: true } }
+  }};
+  const ctx = { profile, liveFeatureDescriptions: new Map() };
+  assert.equal(resolvePowerAction(ctx, false), undefined);
+  assert.equal(resolvePowerAction(ctx, true), undefined);
+  ctx.liveFeatureDescriptions.set("0218", mergeFeatureDescription(undefined, { available: true }));
+  assert.deepEqual(resolvePowerAction(ctx, false), { uid: 536, value: true, feature: "BSH.Common.Command.MainsPowerOff" });
+  ctx.liveFeatureDescriptions.set("0218", mergeFeatureDescription(ctx.liveFeatureDescriptions.get("0218"), { available: false }));
+  ctx.liveFeatureDescriptions.set("021B", mergeFeatureDescription(undefined, { access: "READWRITE" }));
+  assert.equal(resolvePowerAction(ctx, false).value, 3);
+  assert.equal(resolvePowerAction(ctx, true).value, 2);
+  ctx.liveFeatureDescriptions.set("021B", mergeFeatureDescription(ctx.liveFeatureDescriptions.get("021B"), { max: 2 }));
+  assert.equal(resolvePowerAction(ctx, false), undefined);
+  assert.equal(powerRequest("bogus"), undefined);
+  assert.equal(powerRequest(false), false);
+  assert.equal(powerLabel(ctx, 3), "Standby");
+  assert.equal(fullOptionSetRequired(ctx), true);
+  ctx.liveFeatureDescriptions.set("0101", { fullOptionSet: false });
+  assert.equal(fullOptionSetRequired(ctx), false);
+  profile.featureMapping.enumValuesByType["0204"] = { 1: "Off", 2: "On" };
+  assert.equal(resolvePowerAction(ctx, false).value, 1);
+});
+
+test("full option set includes known defaults and false values but never missing values", () => {
+  assert.equal(shouldSendAutomaticStartOption("Dishcare.Dishwasher.Option.HygienePlus", false, false, true), true);
+  assert.equal(shouldSendAutomaticStartOption("Option.Example", 0, 0, true), true);
+  assert.equal(shouldSendAutomaticStartOption("Option.Example", undefined, 0, true), false);
+});
+
+test("reconnect backoff preserves normal offline interval and caps unexpected failures", () => {
+  const { reconnectDelaySeconds } = require("../build/lib/reconnectPolicy");
+  assert.equal(reconnectDelaySeconds(30, 20, "ECONNREFUSED"), 30);
+  assert.equal(reconnectDelaySeconds(30, 2, "Handshake failed"), 60);
+  assert.equal(reconnectDelaySeconds(30, 20, "Handshake failed"), 300);
+  assert.equal(reconnectDelaySeconds("invalid", 1, "Handshake failed"), 30);
+});
+
+test("power description parsing keeps access, zero min and fullOptionSet", () => {
+  const { parseFeatureMapping } = require("../build/lib/profileXml");
+  const result = parseFeatureMapping('<featureMapping/>', '<device><setting uid="021B" access="read" available="true" min="0" max="3"/><command uid="0218" access="writeOnly" available="false"/><selectedProgram uid="0101" fullOptionSet="true"/></device>');
+  assert.equal(result.featureDescriptionsByUid["021B"].min, 0);
+  assert.equal(result.featureDescriptionsByUid["021B"].access, "read");
+  assert.equal(result.featureDescriptionsByUid["0218"].available, false);
+  assert.equal(result.featureDescriptionsByUid["0101"].fullOptionSet, true);
+});

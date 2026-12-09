@@ -24,17 +24,16 @@ export function evaluateEffectivePowerState(device: Pick<RunningDevice, "connect
 }
 
 function resolvePowerState(device: Pick<RunningDevice, "stateValuesByFeature" | "rawValuesByFeature" | "profile">): ioBroker.StateValue | undefined {
-  const stateValue = device.stateValuesByFeature.get(POWER_STATE_FEATURE);
-  if (stateValue !== undefined && stateValue !== null && stateValue !== "") {
-    const mappedStateValue = resolvePowerStateEnumText(device, stateValue);
-    return mappedStateValue ?? stateValue;
-  }
-
+  // PowerState in ioBroker is a boolean; raw telemetry distinguishes Standby,
+  // Off and MainsOff and must take precedence over the lossy switch value.
   const rawValue = device.rawValuesByFeature.get(POWER_STATE_FEATURE);
   const enumText = resolvePowerStateEnumText(device, rawValue);
   if (enumText !== undefined) return enumText;
-
   if (typeof rawValue === "string" || typeof rawValue === "number" || typeof rawValue === "boolean") return rawValue;
+  const stateValue = device.stateValuesByFeature.get(POWER_STATE_FEATURE);
+  if (stateValue === true) return "On";
+  if (stateValue === false) return "Unknown";
+  if (stateValue !== undefined && stateValue !== null && stateValue !== "") return resolvePowerStateEnumText(device, stateValue) ?? stateValue;
   return undefined;
 }
 

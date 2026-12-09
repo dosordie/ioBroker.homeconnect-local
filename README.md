@@ -456,3 +456,9 @@ This adapter is MIT licensed. It was built from local protocol observations and 
 npm install
 npm run build
 ```
+
+### 0.0.19 development: appliance-specific power and protocol compatibility
+
+The existing boolean `settings.PowerState` interface is retained. The adapter now resolves On/Off from the appliance's own enum and access rights; if Off is unavailable, an explicitly available `BSH.Common.Command.MainsPowerOff` can be used, otherwise writable Standby is considered. It never guesses a raw MainsOff value and never uses external power recovery as a substitute for a user power command. Acknowledgements reflect observed state; check `status.effectivePowerState` and `info.connected` for actual status. The command can be used directly if available. The actual models reported in #60 still require live confirmation.
+
+Initial and live descriptions are merged for access, availability and enum range. For appliances with `fullOptionSet=true`, known writable program options are included even when they are default or false; unknown and read-only options are not invented. The established behavior for false or missing flags is retained for compatibility, and selecting a different program does not reuse the previous program's options. Unexpected reconnect failures back off, while expected offline errors retain the configured reconnect interval. Sending on closed clients is blocked; failed sends immediately cancel their pending response. Optional network info failures no longer abort the handshake. JSON repair remains deliberately limited to the known RO snapshot format, rather than accepting arbitrary malformed messages.

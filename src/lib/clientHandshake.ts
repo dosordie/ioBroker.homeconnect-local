@@ -46,7 +46,11 @@ export async function runHomeConnectHandshake(context: HandshakeContext): Promis
   }
 
   if (serviceVersions.ni !== undefined) {
-    const niInfo = await context.sendSync({ resource: "/ni/info", action: "GET" });
-    await context.forwardMessage(niInfo);
+    try {
+      const niInfo = await context.sendSync({ resource: "/ni/info", action: "GET" });
+      await context.forwardMessage(niInfo);
+    } catch (error) {
+      context.log?.debug(`Optional /ni/info failed: ${String(error)}`);
+    }
   }
 }

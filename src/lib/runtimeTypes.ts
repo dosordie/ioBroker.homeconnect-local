@@ -1,6 +1,6 @@
 import { HomeConnectClient } from "./client";
 import { StateMapper } from "./stateMapper";
-import { ApplianceProfile, ConfiguredDevice, HcMessage } from "./types";
+import { ApplianceProfile, ConfiguredDevice, FeatureDescription, HcMessage } from "./types";
 
 export const WATCHDOG_HEARTBEAT_REQUEST: HcMessage = { resource: "/ni/info", version: 1, action: "GET" };
 export const DEFAULT_WATCHDOG_HEARTBEAT_IDLE_MS = 10 * 60 * 1000;
@@ -33,6 +33,7 @@ export interface RunningDevice {
   connected: boolean;
   writableUids: Set<string>;
   readOnlyUids: Set<string>;
+  liveFeatureDescriptions?: Map<string, FeatureDescription>;
   blockedCommands: string[];
   stateValuesByFeature: Map<string, ioBroker.StateValue>;
   rawValuesByFeature: Map<string, unknown>;

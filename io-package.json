@@ -2,9 +2,13 @@
   "_id": "homeconnect-local",
   "common": {
     "name": "homeconnect-local",
-    "version": "0.0.20",
+    "version": "0.0.21",
     "icon": "homeconnect-local.svg",
     "news": {
+      "0.0.21": {
+        "en": "Profile-aware event acknowledgement and rejection, shareable capability diagnostics and bounded AES messages.",
+        "de": "Profilbasierte Ereignisquittierung und Ablehnung, teilbare Gerätediagnose und begrenzte AES-Nachrichtengröße."
+      },
       "0.0.20": {
         "en": "Profile downloader v2 archive compatibility, in-memory ZIP import and native consumption/load units.",
         "de": "Profil-Downloader-v2-Kompatibilität, ZIP-Import im Speicher und korrekte Einheiten für Verbrauch und Beladung."

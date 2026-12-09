@@ -8,6 +8,13 @@ import { base64UrlDecode, formatHost } from "./socket";
 const ENCRYPT_DIRECTION = Buffer.from([0x45]); // E
 const DECRYPT_DIRECTION = Buffer.from([0x43]); // C
 const MINIMUM_MESSAGE_LENGTH = 32;
+export const MAX_AES_MESSAGE_BYTES = 1024 * 1024;
+// Include custom padding and the rolling 16-byte HMAC in the frame limit.
+const MAX_AES_FRAME_BYTES = MAX_AES_MESSAGE_BYTES + 32;
+
+export function assertAesMessageSize(byteLength: number): void {
+  if (byteLength > MAX_AES_MESSAGE_BYTES) throw new Error(`Home Connect AES message exceeds ${MAX_AES_MESSAGE_BYTES} bytes`);
+}
 
 export interface AesSocketEvents {
   message: [payload: string];
@@ -52,7 +59,7 @@ export class HomeConnectAesSocket extends EventEmitter {
     this.resetCryptoState();
 
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(this.url, { perMessageDeflate: false });
+      const ws = new WebSocket(this.url, { perMessageDeflate: false, maxPayload: MAX_AES_FRAME_BYTES });
       this.ws = ws;
       let settled = false;
 
@@ -122,6 +129,7 @@ export class HomeConnectAesSocket extends EventEmitter {
       throw new Error("WebSocket is not connected");
     }
 
+    assertAesMessageSize(Buffer.byteLength(clearText, "utf8"));
     const clearMessage = Buffer.from(clearText, "utf8");
     let padLen = 16 - (clearMessage.length % 16);
     if (padLen === 1) {
@@ -215,6 +223,7 @@ export class HomeConnectAesSocket extends EventEmitter {
       throw new Error("AES decryptor is not initialized");
     }
 
+    if (payload.length > MAX_AES_FRAME_BYTES) throw new Error("Home Connect AES frame exceeds size limit");
     if (payload.length < MINIMUM_MESSAGE_LENGTH) {
       throw new Error(`Message too short: ${payload.length} bytes`);
     }

@@ -1355,3 +1355,42 @@ test("identity response preserves appliance-sensitive deviceType/deviceName/devi
   const wire = JSON.parse(dumpMessage(appIdentityResponse({ action: "NOTIFY", resource: "/ei/initialValues", version: 2, sID: 1, msgID: 2 }, "Test", "id")));
   assert.deepEqual(Object.keys(wire.data[0]), ["deviceType", "deviceName", "deviceID"]);
 });
+
+test("event acknowledgement uses the event UID and respects profile handling, access and live state", () => {
+  const { resolveEventAction, eventActionItems } = require("../build/lib/eventActions");
+  const { parseFeatureMapping } = require("../build/lib/profileXml");
+  const fm = '<featureMapping><feature refUID="0006">BSH.Common.Command.AcknowledgeEvent</feature><feature refUID="0010">BSH.Common.Command.RejectEvent</feature><feature refUID="021C">BSH.Common.Event.ProgramFinished</feature><feature refUID="4003">LaundryCare.Washer.Event.ReleaseRinseHoldPending</feature><feature refUID="0015">BSH.Common.Event.SoftwareUpdateAvailable</feature><feature refUID="020D">BSH.Common.Event.CriticalFault</feature></featureMapping>';
+  const dd = '<device><command uid="0006" access="writeOnly" available="true"/><command uid="0010" access="writeOnly" available="true"/><event uid="021C" handling="acknowledge" level="hint"/><event uid="4003" handling="decision" level="hint"/><event uid="0015" handling="acknowledge" level="hint"/><event uid="020D" handling="acknowledge" level="critical"/></device>';
+  const profile = { featureMapping: parseFeatureMapping(fm, dd) };
+  const ctx = { profile, liveFeatureDescriptions: new Map(), eventValuesByFeature: new Map(Object.values(profile.featureMapping.featuresByUid).filter(x=>x.includes(".Event.")).map(x=>[x,"Present"])) };
+  const finished = "BSH.Common.Event.ProgramFinished";
+  const decision = "LaundryCare.Washer.Event.ReleaseRinseHoldPending";
+  assert.deepEqual(resolveEventAction(ctx,"acknowledge",finished), { uid: 6, value: 0x021C, feature: finished });
+  assert.equal(resolveEventAction(ctx,"reject",finished), undefined);
+  assert.deepEqual(resolveEventAction(ctx,"reject",decision), { uid: 16, value: 0x4003, feature: decision });
+  assert.equal(resolveEventAction(ctx,"acknowledge",true), undefined);
+  assert.equal(resolveEventAction(ctx,"acknowledge","BSH.Common.Event.SoftwareUpdateAvailable"), undefined);
+  assert.equal(resolveEventAction(ctx,"acknowledge","BSH.Common.Event.CriticalFault"), undefined);
+  assert.equal(eventActionItems(ctx).find(x=>x.feature===finished).canAcknowledge,true);
+  ctx.eventValuesByFeature.set(finished,"Confirmed");
+  assert.equal(resolveEventAction(ctx,"acknowledge",finished), undefined);
+  ctx.liveFeatureDescriptions.set("0010",{available:false});
+  assert.equal(resolveEventAction(ctx,"reject",decision), undefined);
+});
+
+test("profile diagnostic report does not serialize credentials, network identifiers or arbitrary raw text", () => {
+  const { profileDiagnosticReport } = require("../build/lib/profileDiagnostics");
+  const profile = { haId:"SECRET-HaId",key:"SECRET-KEY",iv:"SECRET-IV",mac:"SECRET-MAC",serialNumber:"SECRET-SERIAL",profileFile:"SECRET-PATH",vib:"TEST",brand:"SIEMENS",type:"Washer",connectionType:"AES",featureMapping:{ featuresByUid:{"021B":"BSH.Common.Setting.PowerState","9999":"BSH.Common.Status.Example"}, enumTypeByUid:{"021B":"0204"},enumValuesByType:{"0204":{"2":"On"}},featureDescriptionsByUid:{"021B":{access:"read"}},programOptionsByUid:{} } };
+  const ctx = { profile,connected:true,liveFeatureDescriptions:new Map([["021B",{access:"readWrite"}]]),rawValuesByFeature:new Map([["BSH.Common.Setting.PowerState",2],["BSH.Common.Status.Example","SECRET-TEXT"]]) };
+  const report = profileDiagnosticReport(ctx);
+  assert.equal(report.features[0].access,"readWrite");
+  assert.equal(report.features[0].currentEnum,"On");
+  assert.equal(JSON.stringify(report).includes("SECRET"),false);
+  assert.equal(profileDiagnosticReport({...ctx,connected:false}).features[0].currentEnum,undefined);
+});
+
+test("AES payload limit rejects oversized messages before crypto state is changed", () => {
+  const { assertAesMessageSize, MAX_AES_MESSAGE_BYTES } = require("../build/lib/aesSocket");
+  assert.doesNotThrow(()=>assertAesMessageSize(MAX_AES_MESSAGE_BYTES));
+  assert.throws(()=>assertAesMessageSize(MAX_AES_MESSAGE_BYTES+1), /exceeds/);
+});

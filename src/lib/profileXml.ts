@@ -114,7 +114,7 @@ function parseFeatureDescriptions(xml: string): Record<string, FeatureDescriptio
   const parsed = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "", parseAttributeValue: false, parseTagValue: false }).parse(xml) as unknown;
   const result: Record<string, FeatureDescription> = {};
   visitXml(parsed, (name, element) => {
-    if (!["setting", "command", "activeprogram", "selectedprogram", "option"].includes(name.toLowerCase()) || !isXmlElement(element)) return;
+    if (!["setting", "command", "activeprogram", "selectedprogram", "option", "event"].includes(name.toLowerCase()) || !isXmlElement(element)) return;
     // A program-specific option reference is not the global feature description.
     const uid = uidFromElement(element, ["uid"]);
     if (!uid) return;
@@ -126,6 +126,8 @@ function parseFeatureDescriptions(xml: string): Record<string, FeatureDescriptio
       min: min !== undefined && min !== "" && Number.isFinite(Number(min)) ? Number(min) : undefined,
       max: max !== undefined && max !== "" && Number.isFinite(Number(max)) ? Number(max) : undefined,
       fullOptionSet: booleanAttribute(element, "fullOptionSet"),
+      handling: stringAttribute(element, "handling"),
+      level: stringAttribute(element, "level"),
     };
   });
   return result;

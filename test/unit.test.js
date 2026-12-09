@@ -1429,3 +1429,34 @@ test("simple acknowledgement summary excludes decisions and unavailable events",
   assert.deepEqual(eventAcknowledgementSummary(items), {count:2,text_de:"Maschinenpflege empfohlen, Filterreinigung empfohlen"});
   assert.deepEqual(eventAcknowledgementSummary([]), {count:0,text_de:""});
 });
+
+test("decode observed dishwasher session structure and preserve unknown or false values", () => {
+  const { decodeProgramSession } = require("../build/lib/programSession");
+  const mapping = { featuresByUid: {
+    "2004":"Dishcare.Dishwasher.Program.Eco50",
+    "1403":"Dishcare.Dishwasher.Option.HygienePlus",
+    "0272":"BSH.Common.Status.ProgramRunDetail.EndTrigger",
+    "1104":"Dishcare.Dishwasher.Setting.ExtraDry",
+    "1105":"Dishcare.Dishwasher.Setting.HotWater",
+    "1102":"Dishcare.Dishwasher.Setting.RinseAid"
+  }, enumTypeByUid: {"0272":"0001","1105":"0002","1102":"0003"},
+    enumValuesByType: {"0001":{"0":"ProgramFinished"},"0002":{"1":"HotWater"},"0003":{"3":"R03"}},programOptionsByUid:{} };
+  const raw = {start:"2026-01-01T12:15:27+00:00",end:"2026-01-01T16:15:33+00:00",counter:364,sequence:[{configuration:{program:8196,options:[{uid:5123,value:false},{uid:65534,value:0}]},details:[{uid:626,value:0},{uid:4356,value:true},{uid:4357,value:1},{uid:4354,value:3}]}]};
+  const result = decodeProgramSession(raw,mapping);
+  assert.equal(result.durationSeconds,14406);
+  assert.equal(result.counter,364);
+  assert.equal(result.program,"Dishcare.Dishwasher.Program.Eco50");
+  assert.equal(result.program_de,"Eco 50°");
+  assert.equal(result.endTrigger,"ProgramFinished");
+  assert.equal(result.endTrigger_de,"Programm normal beendet");
+  assert.equal(result.sequence[0].options[0].value,false);
+  assert.equal(result.sequence[0].options[1].value,0);
+  assert.equal(result.sequence[0].options[1].feature,undefined);
+  assert.equal(result.sequence[0].details[1].value,true);
+  assert.equal(result.sequence[0].details[2].value,"HotWater");
+  assert.equal(result.sequence[0].details[3].value,"R03");
+  assert.deepEqual(decodeProgramSession(JSON.stringify(raw),mapping),result);
+  assert.equal(decodeProgramSession({...raw,end:"invalid"},mapping).durationSeconds,undefined);
+  assert.equal(decodeProgramSession("unknown",mapping),undefined);
+  assert.equal(decodeProgramSession({...raw,sequence:[]},mapping).program,undefined);
+});

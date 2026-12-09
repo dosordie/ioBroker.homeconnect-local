@@ -23,7 +23,7 @@ import { StateMapper } from "./lib/stateMapper";
 import { activeEventSummaryItems, activeEventSummaryTextDe } from "./lib/eventSummary";
 import { ACKNOWLEDGE_EVENT, REJECT_EVENT, eventActionItems, eventAcknowledgementSummary, isEventActionCommand, resolveEventAction } from "./lib/eventActions";
 import { profileDiagnosticReport } from "./lib/profileDiagnostics";
-import { LATEST_PROGRAM_SESSION, serializeProgramSession } from "./lib/programSession";
+import { LATEST_PROGRAM_SESSION, serializeProgramSession, decodeProgramSession } from "./lib/programSession";
 import { clearProgramPhaseDisplayTargets, coerceStateValueForObjectType, finalProgramEndCompanionTargets, finalProgramEndDisplayTargets, isActiveProgramFinishedEventValue, isFinishedOperationState, isIdleOperationState, isNoActiveProgramValue, isOffEffectivePowerState, nonEmptyClearProgramPhaseDisplayTargets, OPERATION_STATE_FEATURE, PROGRAM_FINISHED_EVENT_FEATURE } from "./lib/programTelemetryFinalizer";
 import { durationToSeconds, isTruthyWrite, parseJsonObject, stateValueToRaw, toStateValue } from "./lib/valueConverter";
 import { mergeStartOptionValues, shouldSendAutomaticStartOption } from "./lib/startOptions";
@@ -893,14 +893,34 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     if (!featureUid(device, LATEST_PROGRAM_SESSION)) return;
     await this.ensureStateObject(`${device.baseId}.program.lastSessionJson`, "Last program session (original JSON payload)", "", "json");
     await this.ensureStateObject(`${device.baseId}.program.lastSessionReceivedAt`, "Last program session received at (not program end time)", "", "date");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionDecodedJson`, "Decoded last program session", "", "json");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionStart`, "Last session start (appliance timestamp)", "", "date");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionEnd`, "Last session end (appliance timestamp)", "", "date");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionDuration`, "Last session duration", 0, "value.interval", false, { unit: "s" });
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionCounter`, "Last session counter (appliance supplied)", 0, "value");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionProgram`, "Last sequence program key", "", "text");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionProgram_de`, "Last sequence program display name", "", "text");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionEndTrigger`, "Last sequence end trigger", "", "text");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionEndTrigger_de`, "Last sequence end trigger (German)", "", "text");
   }
 
   private async writeProgramSession(device: RunningDevice, raw: unknown): Promise<void> {
     const json = serializeProgramSession(raw);
     if (json === undefined) return;
     await this.ensureProgramSessionStates(device);
-    await this.setState(`${device.baseId}.program.lastSessionJson`, json, true);
-    await this.setState(`${device.baseId}.program.lastSessionReceivedAt`, new Date().toISOString(), true);
+    const decoded = decodeProgramSession(raw, device.profile.featureMapping);
+    const base = `${device.baseId}.program`;
+    await this.setState(`${base}.lastSessionDecodedJson`, decoded ? JSON.stringify(decoded) : "", true);
+    await this.setState(`${base}.lastSessionStart`, decoded?.start ?? "", true);
+    await this.setState(`${base}.lastSessionEnd`, decoded?.end ?? "", true);
+    await this.setState(`${base}.lastSessionDuration`, decoded?.durationSeconds ?? null, true);
+    await this.setState(`${base}.lastSessionCounter`, decoded?.counter ?? null, true);
+    await this.setState(`${base}.lastSessionProgram`, decoded?.program ?? "", true);
+    await this.setState(`${base}.lastSessionProgram_de`, decoded?.program_de ?? "", true);
+    await this.setState(`${base}.lastSessionEndTrigger`, decoded?.endTrigger ?? "", true);
+    await this.setState(`${base}.lastSessionEndTrigger_de`, decoded?.endTrigger_de ?? "", true);
+    await this.setState(`${base}.lastSessionJson`, json, true);
+    await this.setState(`${base}.lastSessionReceivedAt`, new Date().toISOString(), true);
   }
 
   private async ensureEventSummaryStates(device: RunningDevice): Promise<void> {

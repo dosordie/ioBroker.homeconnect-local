@@ -1394,3 +1394,10 @@ test("AES payload limit rejects oversized messages before crypto state is change
   assert.doesNotThrow(()=>assertAesMessageSize(MAX_AES_MESSAGE_BYTES));
   assert.throws(()=>assertAesMessageSize(MAX_AES_MESSAGE_BYTES+1), /exceeds/);
 });
+
+test("adapter subscribes to the diagnostic export trigger during startup", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = fs.readFileSync(path.join(__dirname, "../build/main.js"), "utf8");
+  assert.match(source, /subscribeStatesAsync\("\*\.diagnostics\.ExportProfile"\)/);
+});

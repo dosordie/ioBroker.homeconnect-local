@@ -81,6 +81,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     await this.subscribeStatesAsync("*.options.*");
     await this.subscribeStatesAsync("*.commands.*");
     await this.subscribeStatesAsync("*.program.*");
+    await this.subscribeStatesAsync("*.diagnostics.ExportProfile");
     await this.subscribeStatesAsync("discovery.scanNow");
 
     const profilePath = this.currentConfig.profilePath?.trim();
@@ -1110,7 +1111,11 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     const device = this.devices.get(writableState.deviceHaId);
     if (device && writableState.kind === "diagnosticExport") {
       try {
-        if (state.val === true) await this.setState(`${device.baseId}.diagnostics.profileJson`, JSON.stringify(profileDiagnosticReport(device)), true);
+        if (state.val === true) {
+          const report = profileDiagnosticReport(device);
+          await this.setState(`${device.baseId}.diagnostics.profileJson`, JSON.stringify(report), true);
+          this.log.info(`${device.profile.haId}: profile diagnostics exported (${report.features.length} features)`);
+        }
       } finally {
         await this.setState(writableState.stateId, false, true);
       }

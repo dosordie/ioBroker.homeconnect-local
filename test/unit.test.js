@@ -1401,3 +1401,31 @@ test("adapter subscribes to the diagnostic export trigger during startup", () =>
   const source = fs.readFileSync(path.join(__dirname, "../build/main.js"), "utf8");
   assert.match(source, /subscribeStatesAsync\("\*\.diagnostics\.ExportProfile"\)/);
 });
+
+test("latest program session payload is preserved without guessing the device's schema", () => {
+  const { LATEST_PROGRAM_SESSION, serializeProgramSession } = require("../build/lib/programSession");
+  const { StateMapper } = require("../build/lib/stateMapper");
+  const profile = { featureMapping: { featuresByUid: { "0271": LATEST_PROGRAM_SESSION, "0001": "BSH.Common.Command.DeactivateWiFi" }, enumTypeByUid: {}, enumValuesByType: {}, programOptionsByUid: {} } };
+  const mapper = new StateMapper(profile);
+  const raw = { detail: [{uid: 1, value: 0}], unknown: "a" };
+  assert.deepEqual(JSON.parse(serializeProgramSession(raw)), raw);
+  assert.equal(serializeProgramSession("opaque"), '"opaque"');
+  assert.equal(serializeProgramSession(0), "0");
+  assert.equal(serializeProgramSession(null), undefined);
+  const target = mapper.toStateTarget({uid: 0x0271, value: raw});
+  assert.equal(target.id, "status.ProgramSessionSummary.Latest");
+  assert.deepEqual(JSON.parse(target.value), raw);
+  assert.equal(mapper.toStateTarget({uid: 0x0271, value: 1}).value, "1");
+});
+
+test("simple acknowledgement summary excludes decisions and unavailable events", () => {
+  const { eventAcknowledgementSummary } = require("../build/lib/eventActions");
+  const items = [
+    {handling:"acknowledge",canAcknowledge:true,text_de:"Maschinenpflege empfohlen"},
+    {handling:"decision",canAcknowledge:true,text_de:"Entscheidung erforderlich"},
+    {handling:"acknowledge",canAcknowledge:false,text_de:"Bereits bestätigt"},
+    {handling:"ACKNOWLEDGE",canAcknowledge:true,text_de:"Filterreinigung empfohlen"}
+  ];
+  assert.deepEqual(eventAcknowledgementSummary(items), {count:2,text_de:"Maschinenpflege empfohlen, Filterreinigung empfohlen"});
+  assert.deepEqual(eventAcknowledgementSummary([]), {count:0,text_de:""});
+});

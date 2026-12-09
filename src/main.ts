@@ -21,8 +21,9 @@ import { connectionFailureLogLevel, connectionFailureLogMessage, reconnectDelayS
 import { calculateIdleSeconds, DEFAULT_WATCHDOG_HEARTBEAT_IDLE_MS, recordHomeConnectFrame, RunningDevice, shouldHeartbeatDevice, WATCHDOG_HEARTBEAT_REQUEST, WritableState } from "./lib/runtimeTypes";
 import { StateMapper } from "./lib/stateMapper";
 import { activeEventSummaryItems, activeEventSummaryTextDe } from "./lib/eventSummary";
-import { ACKNOWLEDGE_EVENT, REJECT_EVENT, eventActionItems, isEventActionCommand, resolveEventAction } from "./lib/eventActions";
+import { ACKNOWLEDGE_EVENT, REJECT_EVENT, eventActionItems, eventAcknowledgementSummary, isEventActionCommand, resolveEventAction } from "./lib/eventActions";
 import { profileDiagnosticReport } from "./lib/profileDiagnostics";
+import { LATEST_PROGRAM_SESSION, serializeProgramSession } from "./lib/programSession";
 import { clearProgramPhaseDisplayTargets, coerceStateValueForObjectType, finalProgramEndCompanionTargets, finalProgramEndDisplayTargets, isActiveProgramFinishedEventValue, isFinishedOperationState, isIdleOperationState, isNoActiveProgramValue, isOffEffectivePowerState, nonEmptyClearProgramPhaseDisplayTargets, OPERATION_STATE_FEATURE, PROGRAM_FINISHED_EVENT_FEATURE } from "./lib/programTelemetryFinalizer";
 import { durationToSeconds, isTruthyWrite, parseJsonObject, stateValueToRaw, toStateValue } from "./lib/valueConverter";
 import { mergeStartOptionValues, shouldSendAutomaticStartOption } from "./lib/startOptions";
@@ -514,6 +515,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     await this.ensureHobActiveZoneObjects(device);
     await this.ensureStartAvailabilityStates(device);
     await this.ensureProgramStates(device);
+    await this.ensureProgramSessionStates(device);
     await this.ensureEventSummaryStates(device);
     await this.prepareEventActions(device);
     await this.prepareProfileDiagnostics(device);
@@ -887,6 +889,20 @@ class HomeconnectLocalAdapter extends utils.Adapter {
   }
 
 
+  private async ensureProgramSessionStates(device: RunningDevice): Promise<void> {
+    if (!featureUid(device, LATEST_PROGRAM_SESSION)) return;
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionJson`, "Last program session (original JSON payload)", "", "json");
+    await this.ensureStateObject(`${device.baseId}.program.lastSessionReceivedAt`, "Last program session received at (not program end time)", "", "date");
+  }
+
+  private async writeProgramSession(device: RunningDevice, raw: unknown): Promise<void> {
+    const json = serializeProgramSession(raw);
+    if (json === undefined) return;
+    await this.ensureProgramSessionStates(device);
+    await this.setState(`${device.baseId}.program.lastSessionJson`, json, true);
+    await this.setState(`${device.baseId}.program.lastSessionReceivedAt`, new Date().toISOString(), true);
+  }
+
   private async ensureEventSummaryStates(device: RunningDevice): Promise<void> {
     await this.ensureStateObject(`${device.baseId}.status.eventSummary_de`, "Active event summary (German)", "", "text");
     await this.ensureStateObject(`${device.baseId}.status.activeEventsJson`, "Active events JSON", "[]", "json");
@@ -917,6 +933,11 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     await this.ensureStateObject(`${device.baseId}.status.eventActionsJson`, "Active events and allowed actions", "[]", "json");
     const items = device.connected ? eventActionItems(device) : [];
     await this.setState(`${device.baseId}.status.eventActionsJson`, JSON.stringify(items), true);
+    const summary = eventAcknowledgementSummary(items);
+    await this.ensureStateObject(`${device.baseId}.status.acknowledgeableEventCount`, "Pending simple event acknowledgements", 0, "value");
+    await this.ensureStateObject(`${device.baseId}.status.acknowledgeableEventsText_de`, "Pending acknowledgement texts (German)", "", "text");
+    await this.setState(`${device.baseId}.status.acknowledgeableEventCount`, summary.count, true);
+    await this.setState(`${device.baseId}.status.acknowledgeableEventsText_de`, summary.text_de, true);
   }
 
   private async prepareProfileDiagnostics(device: RunningDevice): Promise<void> {
@@ -1585,6 +1606,7 @@ class HomeconnectLocalAdapter extends utils.Adapter {
     await this.writeEnumCompanionStates(device, target);
     device.stateValuesByFeature.set(target.name, normalizedValue);
     device.rawValuesByFeature.set(target.name, target.rawValue);
+    if (target.name === LATEST_PROGRAM_SESSION) await this.writeProgramSession(device, target.rawValue);
     if (target.category === "events") device.eventValuesByFeature.set(target.name, normalizedValue);
     this.updateProgramOptionContextMarker(device, target);
     await this.writeRootProgramAliasValues(device, target, normalizedValue);

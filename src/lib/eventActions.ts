@@ -53,3 +53,9 @@ export function eventActionItems(context: EventContext) {
     };
   });
 }
+
+/** Simple notifications only, never decision events in a generic acknowledgement UI. */
+export function eventAcknowledgementSummary(items: ReturnType<typeof eventActionItems>): { count: number; text_de: string } {
+  const pending = items.filter(item => item.canAcknowledge && item.handling.toLowerCase() === "acknowledge");
+  return { count: pending.length, text_de: pending.map(item => item.text_de).join(", ") };
+}

@@ -478,3 +478,9 @@ Inspired by [HomeConnect Local HASS](https://github.com/chris-mc1/homeconnect_lo
 For issue reports, set `diagnostics.ExportProfile` to true (ack=false), then copy `diagnostics.profileJson`. This is a deliberately restricted capabilities report with model, enum maps, static/live access, availability and handling, excluding profile secrets, network addresses, raw messages, serial numbers and arbitrary raw text. Review before sharing. The report is available offline; enum telemetry is only included when connected. The original XML archives remain local.
 
 The AES transport now bounds outgoing plaintext at 1 MiB and incoming frames at 1 MiB plus encryption overhead, inspired by [go-homeconnect2mqtt v0.20.1](https://github.com/SukramJ/go-homeconnect2mqtt/releases/tag/v0.20.1). Wi-Fi RSSI has dBm metadata. Real-device event actions still need testing.
+
+#### Latest program session and visualization helpers
+
+Devices declaring `BSH.Common.Status.ProgramSessionSummary.Latest` get `program.lastSessionJson` and `program.lastSessionReceivedAt`. The latter records receipt time, not the end of the program. The original value is preserved as JSON when actually supplied by a normal mandatory snapshot or notification; an empty/null report does not erase the last received session. No additional polling or speculative field/unit decoding. The existing `status.ProgramSessionSummary.Latest` remains present when reported. If no data is received, the new states remain unpopulated.
+
+For Node-RED/visualizations, `status.acknowledgeableEventCount` and `status.acknowledgeableEventsText_de` describe currently allowed simple acknowledgements (not decisions). Use `status.eventActionsJson` for the individual feature names and `commands.AcknowledgeEvent` for explicit acknowledgement. Do not send true to the string command. The device's feedback determines whether an event is still pending.

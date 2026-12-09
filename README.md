@@ -8,7 +8,7 @@ Local LAN adapter for Bosch, Siemens and other BSH Home Connect appliances.
 
 The adapter talks to Home Connect appliances directly in the local network instead of using the Home Connect cloud API during runtime. It uses local appliance profiles containing the device key, feature mapping and device description.
 
-> **Project status:** experimental but already usable for local monitoring and selected local control/write tests. The object schema can still change while the adapter is developed.
+> **Project status:** usable for local monitoring and supported local control. Version 0.1.0 is a pre-1.0 development release; device-specific compatibility and the object schema may still evolve.
 
 ## Current project status
 
@@ -486,3 +486,21 @@ Devices declaring `BSH.Common.Status.ProgramSessionSummary.Latest` get `program.
 For Node-RED/visualizations, `status.acknowledgeableEventCount` and `status.acknowledgeableEventsText_de` describe currently allowed simple acknowledgements (not decisions). Use `status.eventActionsJson` for the individual feature names and `commands.AcknowledgeEvent` for explicit acknowledgement. Do not send true to the string command. The device's feedback determines whether an event is still pending.
 
 The observed dishwasher session schema (start, end, counter, sequence/configuration/options/details) is now decoded using each appliance's own UID and enum mapping. `program.lastSessionDecodedJson` retains every decoded sequence with raw values, including unknown UIDs. Convenience states: `lastSessionStart`, `lastSessionEnd`, `lastSessionDuration` (seconds), `lastSessionCounter`, `lastSessionProgram` and `lastSessionProgram_de`, `lastSessionEndTrigger` and `lastSessionEndTrigger_de`. Program and end trigger refer to the final sequence; all sequences remain in the JSON. Timestamps retain the device's timezone offset; receipt time is separate. Unknown fields or invalid dates are not fabricated; duration/counter are null when unavailable. No consumption estimates are derived. Use the appliance-supplied counter to deduplicate repeat snapshots rather than counting receipt timestamps.
+
+
+## 0.1.0 — 2026-12-09
+
+Consolidates the development versions 0.0.19–0.0.21 since 0.0.18.
+
+- Profile-aware PowerState and MainsPowerOff, including live access and availability.
+- More robust handshake, snapshot recovery and reconnect backoff.
+- fullOptionSet-aware program starts.
+- Profile downloader v2 compatibility and in-memory ZIP import.
+- Correct native units for supported consumption and load features.
+- Explicit event acknowledgement/rejection with safety checks and visualization states.
+- Shareable profile capability diagnostics without connection secrets.
+- Bounded AES messages.
+- Last program session raw and decoded states on appliances reporting them.
+- Regression tests for these features.
+
+Existing profiles can be reused. Program session summaries depend on appliance support. Event commands now take an exact feature name rather than a boolean. PowerState writes are restricted to supported, currently writable actions. Recovery remains opt-in. This is a pre-1.0 adapter; device-specific compatibility and real-world write support are not guaranteed.
